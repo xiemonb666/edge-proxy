@@ -1,0 +1,110 @@
+"""Local policy and profile invariants. No target is contacted."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from generate import credentials, rendered
+from profiles import AUTH_RESOURCES, BULK, CONNECTIVITY, INTERACTIVE, make, native
+
+CFG = dict(
+    label="Lab", domain="edge.example.org", ipv4="192.0.2.25", ipv6="2001:db8::43",
+    interface="eth0", ssh_ports=[22], lanes=6, lane_mbps=153, client_bytes=800_000_000_000,
+    wire_bytes=1_800_000_000_000, test_bytes=200_000_000_000,
+    cert_chain="/test/chain", cert_key="/test/key",
+)
+
+
+class Regional(unittest.TestCase):
+    def test_exact_connectivity_direct(self):
+        for private in (True, False):
+            p = make(CFG, private=private)
+            rules = p["rules"]
+            policy = p["dns"]["nameserver-policy"]
+            for h in CONNECTIVITY:
+                self.assertIn(h, p["dns"]["fake-ip-filter"])
+                self.assertEqual(policy[h], ["system"])
+                self.assertLess(rules.index(f"DOMAIN,{h},DIRECT"), rules.index("RULE-SET,SitesWorld,Lab"))
+            for root in ["apple.com", "gstatic.com", "google.com", "microsoft.com"]:
+                self.assertNotIn(f"DOMAIN-SUFFIX,{root},DIRECT", rules)
+
+    def test_unclassified_and_service_precedence(self):
+        for lite in (True, False):
+            a = make(CFG, lite)
+            b = make(CFG, lite, private=True)
+            self.assertEqual(a["rules"], b["rules"])
+            self.assertEqual(a["proxies"], b["proxies"])
+            self.assertEqual(a["dns"]["fallback"], b["dns"]["nameserver"])
+            self.assertNotIn("fallback", b["dns"])
+            self.assertIs(a["dns"]["fallback-lazy-query"], True)
+            self.assertIs(a["dns"]["fallback-filter"]["geoip"], False)
+            self.assertTrue(all(u.startswith("https://") and u.endswith("#DIRECT")
+                                for u in a["dns"]["nameserver"]))
+            self.assertNotIn("direct-nameserver", a["dns"])
+            for profile in [a, b]:
+                dns = profile["dns"]
+                policy = dns["nameserver-policy"]
+                self.assertTrue(all(u.startswith("https://") for u in dns["default-nameserver"]))
+                self.assertTrue(all(u.endswith("#Lab") for u in policy["rule-set:SitesWorld"]))
+                self.assertEqual(policy["rule-set:SitesCN"], a["dns"]["nameserver"])
+                rules = profile["rules"]
+                for host in INTERACTIVE + AUTH_RESOURCES + BULK:
+                    self.assertEqual(policy["+." + host], policy["rule-set:SitesWorld"])
+                    group = "Download" if host in BULK else "Lab"
+                    self.assertLess(rules.index(f"DOMAIN-SUFFIX,{host},{group}"),
+                                    rules.index("RULE-SET,SitesCN,DIRECT"))
+                self.assertLess(rules.index("DOMAIN-SUFFIX,api-inference.huggingface.co,Lab"),
+                                rules.index("DOMAIN-SUFFIX,huggingface.co,Download"))
+                self.assertEqual(rules[-5:], [
+                    "RULE-SET,SitesCN,DIRECT", "RULE-SET,IPCN,DIRECT,no-resolve",
+                    "RULE-SET,SitesWorld,Lab", "RULE-SET,IPCN,DIRECT", "MATCH,Lab",
+                ])
+
+    def test_uniform_valid_private_bodies(self):
+        for cfg in [CFG, {**CFG, "ipv6": "", "lanes": 2},
+                    {**CFG, "label": "A" * 27, "lanes": 10, "_ech_public": "A" * 192}]:
+            owner, guest = credentials(), credentials()
+            files, front, _ = rendered(cfg, owner, {"tablet": guest})
+            self.assertIn("wants_private_lite", front)
+            self.assertIn("wants_private", front)
+            sizes = set()
+            for prefix, cred in [("", owner), ("device-tablet.", guest)]:
+                for name in ("profile.yaml", "lite.yaml", "private.yaml", "private-lite.yaml",
+                             "mixed.json", "native.json"):
+                    label = prefix + name
+                    body = files[label]
+                    self.assertIn("file /etc/edge-proxy/" + label + " ", front)
+                    self.assertIn(cred["AT"], body)
+                    self.assertIn(cred["HY"], body)
+                    sizes.add(len(body.encode("utf8")))
+                    if name.endswith(".json"):
+                        json.loads(body)
+                    else:
+                        profile = yaml.safe_load(body)
+                        self.assertEqual(name.startswith("private"), "fallback" not in profile["dns"])
+                        self.assertEqual(len(profile["proxies"]),
+                                         (5 if cfg["ipv6"] else 3)
+                                         + (2 if "lite" in name else cfg["lanes"]))
+            self.assertEqual(len(sizes), 1)
+            self.assertLessEqual(sizes.pop(), 28672)
+
+    def test_native_private_resolution(self):
+        for tun in [False, True]:
+            p = native(CFG, credentials(), tun)
+            dns = p["dns"]
+            self.assertEqual(dns["rules"][0]["server"], "device-dns")
+            self.assertIn("captive.apple.com", dns["rules"][0]["domain"])
+            self.assertEqual(p["route"]["rules"][1]["outbound"], "Local")
+            self.assertTrue(dns["rules"][1]["remove_client_subnet"])
+            backup = next(s for s in dns["servers"] if s["tag"] == "cn-backup")
+            self.assertEqual(backup["server"], "doh.pub")
+            self.assertEqual(backup["domain_resolver"]["server"], "local-dns")
+            self.assertNotIn("120.53.53.53", json.dumps(p))
+
+
+if __name__ == "__main__":
+    unittest.main()

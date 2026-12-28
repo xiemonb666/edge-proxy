@@ -12,18 +12,57 @@ import time
 from pathlib import Path
 
 HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/edge-proxy")
+DEPLOYED = Path("/etc/edge-proxy-tls/fullchain.pem")
 
 
 def active(unit):
     return sp.run(["systemctl", "is-active", "--quiet", unit], timeout=4).returncode == 0
 
 
-def status(cfg):
+def _leaf(chain):
+    # The deployed file also contains intermediates. TLS exposes the leaf as DER.
+    begin = b"-----BEGIN CERTIFICATE-----"
+    end = b"-----END CERTIFICATE-----"
+    start = chain.index(begin)
+    stop = chain.index(end, start) + len(end)
+    return ssl.PEM_cert_to_DER_cert(chain[start:stop].decode("ascii"))
+
+
+def _tcp_tls(domain, expected):
+    """Validate the local TCP listener only. No DNS lookup, HTTP request or credentials."""
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+            raw.settimeout(0.4)
+            raw.connect(("127.0.0.1", 443))
+            with ctx.wrap_socket(raw, server_hostname=domain) as conn:
+                return "match" if conn.getpeercert(binary_form=True) == expected else "mismatch"
+    except ssl.SSLCertVerificationError:
+        return "invalid"
+    except OSError:
+        return "unavailable"
+
+
+def require_live(cfg):
+    """Allow a short grace period for asynchronous service reloads."""
+    expected = _leaf(DEPLOYED.read_bytes())
+    for delay in (0, 0.1, 0.2, 0.4, 0.8, 1.6):
+        if delay:
+            time.sleep(delay)
+        result = _tcp_tls(cfg["domain"], expected)
+        if result == "match":
+            return
+    raise RuntimeError(f"Local TCP TLS check failed ({result})")
+
+
+def status(cfg, *, live=True):
     domain = cfg["domain"]
-    live = Path("/etc/edge-proxy-tls/fullchain.pem")
+    chain = DEPLOYED.read_bytes()
     raw = sp.check_output(
-        ["openssl", "x509", "-enddate", "-issuer", "-noout", "-in", live], text=True, timeout=4
-    )
+        ["openssl", "x509", "-enddate", "-issuer", "-noout"], input=chain, timeout=4
+    ).decode("utf-8", "replace")
     fields = dict(s.split("=", 1) for s in raw.splitlines() if "=" in s)
     ts = ssl.cert_time_to_seconds(fields["notAfter"])
     result = dict(
@@ -32,7 +71,8 @@ def status(cfg):
         days=int((ts - time.time()) // 86400),
         managed_by="external",
         renewal=False,
-        synchronized=Path(cfg["cert_chain"]).read_bytes() == live.read_bytes(),
+        synchronized=Path(cfg["cert_chain"]).read_bytes() == chain,
+        tcp_tls=_tcp_tls(domain, _leaf(chain)) if live else "skipped",
     )
     if cfg["cert_chain"] == f"/etc/letsencrypt/live/{domain}/fullchain.pem":
         result["managed_by"] = "certbot"
@@ -55,7 +95,7 @@ def status(cfg):
 
 
 def renew(cfg):
-    state = status(cfg)
+    state = status(cfg, live=False)
     if state["managed_by"] == "certbot":
         args = ["certbot", "renew", "--cert-name", cfg["domain"], "--quiet", "--non-interactive"]
     elif state["managed_by"] == "acme.sh":
@@ -66,11 +106,12 @@ def renew(cfg):
         )
     if sp.run(args, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=300).returncode:
         raise RuntimeError("ACME renewal check failed. Check port 80, public DNS and ACME logs.")
-    current = status(cfg)
+    current = status(cfg, live=False)
     if not current["synchronized"]:
         raise RuntimeError(
             "Certificate changed but deploy hook did not finish. Run sudo proxyctl cert"
         )
+    require_live(cfg)
     print("到期检查已完成，证书有效至", current["expires"])
 
 

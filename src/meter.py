@@ -9,6 +9,7 @@ import datetime as dt
 import json
 import os
 import pwd
+import re
 import socket
 import subprocess as sp
 import time
@@ -173,30 +174,83 @@ def recover(record):
     return {**record.get("sealed", record["grants"]), "up": record["up"]}
 
 
-def initialize(cfg, trial=False):
-    present = existing()
-    if not LEDGER.exists():
-        if present or (STATE / "commissioned").exists():
-            raise RuntimeError("Missing ledger. Recovery required")
-        phase = "trial" if trial else "live"
-        state = reset(cfg, phase, month(), {"client": 0, "wire": baseline(cfg)}, False)
-        put(STATE / "commissioned", "1\n")
-        return state
+def validate_record(record):
+    """Reject inconsistent checkpoints before a rollover or recovery."""
+    if record["phase"] not in ("trial", "live") or not re.fullmatch(
+        r"[0-9]{4}-(?:0[1-9]|1[0-2])", record["month"]
+    ):
+        raise RuntimeError("Invalid accounting period or phase")
+    sealed = record.get("sealed", record["last"])
+    if "sealing" in record and record["sealing"] is not True:
+        raise RuntimeError("Invalid seal intent")
+    if sum((bool(record.get("pending")), "sealing" in record, "sealed" in record)) > 1:
+        raise RuntimeError("Conflicting checkpoint states")
+    for k in KEYS:
+        last, bound, cap = record["last"][k], record["grants"][k], record["caps"][k]
+        if any(type(n) is not int for n in (last, bound, cap, sealed[k])):
+            raise RuntimeError("Invalid accounting counter")
+        if not 0 <= last <= bound <= cap or sealed[k] < last:
+            raise RuntimeError("Inconsistent accounting bounds")
+    if type(record["up"]) is not int or not 0 <= record["up"] <= sealed["client"]:
+        raise RuntimeError("Invalid upload counter")
+
+
+def bootstrap(cfg, trial=False, write=put):
+    """Called only by the first installer, under its admin lock."""
+    marker = STATE / "commissioned"
+    if existing() or marker.exists() or LEDGER.exists():
+        raise RuntimeError("Existing accounting state. Refusing to initialize")
+    phase = "trial" if trial else "live"
+    caps = limits(cfg, phase)
+    used = dict(client=0, wire=min(baseline(cfg), caps["wire"]), up=0)
+    record = prepare(phase, month(), used, caps)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write(LEDGER, dump({**record, "sealed": record["last"]}))
+    write(marker, "1\n")
+
+
+def initialize(cfg):
+    # StateDirectory can be recreated empty after storage loss. A service
+    # restart must never interpret that as permission to issue a new budget.
+    if not LEDGER.is_file():
+        raise RuntimeError("Missing ledger. Recovery required")
     old = load(LEDGER)
-    if old["month"] > month():
+    validate_record(old)
+    period = month()
+    if old["month"] > period:
         raise RuntimeError("Clock went backwards")
-    if old["month"] != month():
-        return reset(cfg, old["phase"], month(), dict(client=0, wire=0), present)
+    present = existing()
+    if old["month"] != period:
+        return reset(cfg, old["phase"], period, dict(client=0, wire=0), present)
     if old["caps"] != limits(cfg, old["phase"]):
         raise RuntimeError("Active month limits changed. Refusing to reset counters")
-    if present and not old.get("pending") and "sealed" not in old:
+    used = recover(old)
+    if present and not old.get("pending"):
+        if old.get("sealing"):
+            # The process could have stopped before or after the nft commit.
+            # Finish blocking client traffic before trusting a live sample.
+            block_clients(retry=True)
         live = adjusted(counters())
-        if all(
+        if old.get("sealing"):
+            # Never reuse a table that may still contain the temporary drops.
+            # Retain the pre-debited bound for any rolled-back counter.
+            for k in KEYS:
+                if live["grants"][k] > old["grants"][k]:
+                    raise RuntimeError("Unexpected kernel grant while sealing")
+                if live[k] >= old["last"][k]:
+                    used[k] = live[k]
+            used["up"] = max(used["up"], live["up"])
+        elif "sealed" in old:
+            # SSH and maintenance traffic can advance wire after seal().
+            # Both snapshots are cumulative, so never add them together.
+            for key in (*KEYS, "up"):
+                used[key] = max(used[key], live[key])
+        elif all(
             old["last"][k] <= live[k] <= old["grants"][k] and live["grants"][k] <= old["grants"][k]
             for k in KEYS
         ):
             return old
-    return reset(cfg, old["phase"], month(), recover(old), present)
+    return reset(cfg, old["phase"], period, used, present)
 
 
 def publish(used, state, update=True):
@@ -225,8 +279,11 @@ def run(cfg):
     state = initialize(cfg)
     lastpush = 0
     while True:
-        if month() > state["month"]:
-            state = reset(cfg, state["phase"], month(), dict(client=0, wire=0), True)
+        period = month()
+        if period < state["month"]:
+            raise RuntimeError("Clock went backwards")
+        if period > state["month"]:
+            state = reset(cfg, state["phase"], period, dict(client=0, wire=0), True)
         used = counters()
         if any(used["grants"][k] > state["grants"][k] or used[k] < state["last"][k] for k in KEYS):
             raise RuntimeError("Untrusted accounting state")
@@ -242,20 +299,38 @@ def run(cfg):
         time.sleep(0.45)
 
 
+def block_clients(retry=False):
+    # The comment and all four drops are installed in one nft transaction.
+    # Repeated recovery attempts must not accumulate duplicate rules.
+    marker = "edge-meter-seal"
+    if retry:
+        chain = json.loads(nft(f"list chain inet {TABLE} input"))["nftables"]
+        if any(item.get("rule", {}).get("comment") == marker for item in chain):
+            return
+    nft(f"""insert rule inet {TABLE} input udp dport 443 drop comment "{marker}"
+insert rule inet {TABLE} output udp sport 443 drop
+insert rule inet {TABLE} output oifname "lo" tcp dport 16080 drop
+insert rule inet {TABLE} output oifname "lo" tcp sport 16080 drop""")
+
+
 def seal():
     # Stop serving the data plane before the final durable checkpoint.
     if not LEDGER.exists() or not existing():
         return
     state = load(LEDGER)
-    if state.get("pending"):
+    validate_record(state)
+    if state.get("pending") or "sealed" in state:
         return
-    nft(f"""insert rule inet {TABLE} input udp dport 443 drop
-insert rule inet {TABLE} output udp sport 443 drop
-insert rule inet {TABLE} output oifname "lo" tcp dport 16080 drop
-insert rule inet {TABLE} output oifname "lo" tcp sport 16080 drop""")
+    retry = state.get("sealing", False)
+    if not retry:
+        put(LEDGER, dump({**state, "sealing": True}))
+    block_clients(retry)
     v = adjusted(counters())
+    if any(v["grants"][k] > state["grants"][k] for k in KEYS):
+        raise RuntimeError("Unexpected kernel grant while sealing")
     if any(v[k] < state["last"][k] for k in KEYS):
         raise RuntimeError("Counter rollback")
+    state.pop("sealing", None)
     state.update(sealed={k: v[k] for k in KEYS}, up=v["up"])
     put(LEDGER, dump(state))
 
@@ -273,10 +348,11 @@ def main():
     elif action == "seal":
         seal()
     elif action == "start":
-        state = initialize(cfg, (ETC / "trial").exists())
+        state = initialize(cfg)
         publish(counters(), state)
     elif action == "commission":
         state = load(LEDGER)
+        validate_record(state)
         if state["phase"] != "trial" or "sealed" not in state:
             raise RuntimeError("Commission only once from a stopped test instance")
         reset(cfg, "live", month(), dict(client=0, wire=state["sealed"]["wire"]), existing())

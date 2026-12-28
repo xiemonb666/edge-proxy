@@ -9,28 +9,55 @@ from base import SOURCE
 from privacy import public_pem
 from mihomo_rules import rulesets
 
+# Only captive-portal discovery belongs on the local network. Do not
+# broaden these exceptions to the rest of Apple, Google or Microsoft.
+CONNECTIVITY = [
+    "www.msftconnecttest.com", "ipv6.msftconnecttest.com",
+    "www.msftncsi.com", "dns.msftncsi.com",
+    "captive.apple.com", "connectivitycheck.gstatic.com", "connectivitycheck.android.com",
+]
+
 INTERACTIVE = [
     "chatgpt.com",
     "openai.com",
     "oaistatic.com",
     "oaiusercontent.com",
+    "oaistatsig.com",
     "gemini.google.com",
     "aistudio.google.com",
     "generativelanguage.googleapis.com",
     "claude.ai",
     "anthropic.com",
     "claude.com",
+    "claudeusercontent.com",
     "perplexity.ai",
     "api-inference.huggingface.co",
     "router.huggingface.co",
     "inference.huggingface.co",
 ]
+# Narrow authentication and device-validation dependencies. Keep unrelated
+# Apple, identity-provider and CDN domains on the original geographic policy.
 AUTH_RESOURCES = [
+    "cdn.openaimerge.com",
+    "cdn.workos.com",
+    "forwarder.workos.com",
+    "frontend-apps-multi-region.workos.com",
+    "images.workoscdn.com",
+    "setup.workos.com",
+    "workos.imgix.net",
+    "humb.apple.com",
+    "register.appattest.apple.com",
     "www.gstatic.com",
+    "accounts.gstatic.com",
+    "ssl.gstatic.com",
     "accounts.google.com",
     "apis.google.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "aida.googleapis.com",
     "clients6.google.com",
     "lh3.googleusercontent.com",
+    "challenges.cloudflare.com",
 ]
 BULK = [
     "huggingface.co",
@@ -52,12 +79,20 @@ BULK = [
 ]
 
 
-def make(settings, lite=False):
+def make(settings, lite=False, *, private=False):
     ip4, ip6, domain = settings["ipv4"], settings.get("ipv6", ""), settings["domain"]
     lanes = 2 if lite else int(settings["lanes"])
     down = 0 if lite else int(settings["lane_mbps"])
-    localdns = ["https://223.5.5.5/dns-query#DIRECT", "https://120.53.53.53/dns-query#DIRECT"]
-    worldwide = ["https://1.1.1.1/dns-query#Gateway", "https://8.8.8.8/dns-query#Gateway"]
+    gateway = settings.get("label", "Gateway")
+    localdns = ["https://223.5.5.5/dns-query#DIRECT", "https://doh.pub/dns-query#DIRECT"]
+    worldwide = [f"https://1.1.1.1/dns-query#{gateway}", f"https://8.8.8.8/dns-query#{gateway}"]
+    # Keep DNS precedence consistent with routing, including at cold start.
+    policy = {host: ["system"] for host in CONNECTIVITY}
+    policy.update({"rule-set:SitesPrivate": ["system"], "+.cn": localdns[:]})
+    for host in INTERACTIVE + AUTH_RESOURCES + BULK:
+        policy["+." + host] = worldwide[:]
+    policy["rule-set:SitesCN"] = localdns[:]
+    policy["rule-set:SitesWorld"] = worldwide[:]
     profile = {
         "mixed-port": 7890,
         "allow-lan": False,
@@ -83,25 +118,26 @@ def make(settings, lite=False):
                 "+.home.arpa",
                 "localhost",
                 domain,
-                "+.msftconnecttest.com",
-                "+.msftncsi.com",
+                *CONNECTIVITY,
             ],
-            "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+            "default-nameserver": ["https://223.5.5.5/dns-query", "https://223.6.6.6/dns-query"],
             "proxy-server-nameserver": localdns[:],
-            "direct-nameserver": localdns[:],
-            "direct-nameserver-follow-policy": True,
-            "nameserver-policy": {
-                "rule-set:SitesPrivate": ["system"],
-                "rule-set:SitesCN": localdns[:],
-                "+.cn": localdns[:],
-            },
-            "nameserver": worldwide[:],
+            "nameserver-policy": policy,
+            "nameserver": worldwide[:] if private else localdns[:],
         },
         "proxies": [],
     }
     profile["rule-providers"] = rulesets()
-    for host in AUTH_RESOURCES:
-        profile["dns"]["nameserver-policy"][host] = worldwide[:]
+    if not private:
+        # Only retry a missing address family, a failed query or an invalid
+        # response through the gateway. Do not race every lookup twice.
+        profile["dns"].update({
+            "fallback": worldwide[:],
+            "fallback-lazy-query": True,
+            "fallback-filter": {
+                "geoip": False, "ipcidr": ["0.0.0.0/8", "127.0.0.0/8", "::/128", "::1/128"]
+            },
+        })
     grp = []
 
     def node(v, kind="H", lane=0):
@@ -211,6 +247,7 @@ def make(settings, lite=False):
         "IP-CIDR6," + net + ",DIRECT,no-resolve"
         for net in ["::1/128", "fc00::/7", "fe80::/10", "ff00::/8"]
     )
+    rules.extend("DOMAIN," + host + ",DIRECT" for host in CONNECTIVITY)
     rules.extend(["RULE-SET,SitesPrivate,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT"])
     # Explicit rules keep latency-sensitive requests out of the download pool.
     for host in INTERACTIVE + AUTH_RESOURCES:
@@ -242,13 +279,9 @@ def make(settings, lite=False):
                 if x not in (h6, a6)
             ]
         profile["rules"] = [r for r in rules if not r.startswith("IP-CIDR6,/")]
-    if settings.get("label", "Gateway") != "Gateway":
-        name = settings["label"]
-        profile["dns"]["nameserver"] = [n.replace("#Gateway", "#" + name) for n in worldwide]
-        for host in AUTH_RESOURCES:
-            profile["dns"]["nameserver-policy"][host] = profile["dns"]["nameserver"][:]
-        profile["proxy-groups"][0]["name"] = name
-        profile["rules"] = [r.replace(",Gateway", "," + name) for r in profile["rules"]]
+    if gateway != "Gateway":
+        profile["proxy-groups"][0]["name"] = gateway
+        profile["rules"] = [r.replace(",Gateway", "," + gateway) for r in profile["rules"]]
     return profile
 
 
@@ -325,6 +358,9 @@ def native(settings, data, tun=True):
             domain_resolver=dict(server="local-dns", strategy="prefer_ipv4"),
         ),
     ]
+    outbounds.append(dict(
+        type="direct", tag="Local", domain_resolver=dict(server="device-dns")
+    ))
     cn_rules = [
         dict(
             type="remote",
@@ -340,6 +376,7 @@ def native(settings, data, tun=True):
     domestic = dict(domain_suffix=[".cn"], rule_set="geosite-cn")
     dns = {
         "servers": [
+            dict(type="local", tag="device-dns"),
             dict(
                 type="https",
                 tag="local-dns",
@@ -349,7 +386,8 @@ def native(settings, data, tun=True):
             dict(
                 type="https",
                 tag="cn-backup",
-                server="120.53.53.53",
+                server="doh.pub",
+                domain_resolver=dict(server="local-dns", strategy="prefer_ipv4"),
                 tls=dict(enabled=True, server_name="doh.pub"),
             ),
             dict(
@@ -367,8 +405,10 @@ def native(settings, data, tun=True):
             ),
         ],
         "rules": [
-            dict(domain_suffix=INTERACTIVE + AUTH_RESOURCES + BULK, server="remote-dns"),
-            dict(domain=[domain, "localhost"], domain_suffix=local_suffix, server="local-dns"),
+            dict(domain=["localhost", *CONNECTIVITY], domain_suffix=local_suffix, server="device-dns"),
+            dict(domain_suffix=INTERACTIVE + AUTH_RESOURCES + BULK, server="remote-dns",
+                 remove_client_subnet=True),
+            dict(domain=[domain], server="local-dns", remove_client_subnet=True),
             # Two local resolvers race only for a domestic name. A valid
             # answer wins without waiting for the other provider's timeout.
             dict(
@@ -408,7 +448,8 @@ def native(settings, data, tun=True):
     }
     rules = [
         dict(port=53, action="hijack-dns"),
-        dict(domain=[domain, "localhost"], domain_suffix=local_suffix, outbound="Direct"),
+        dict(domain=["localhost", *CONNECTIVITY], domain_suffix=local_suffix, outbound="Local"),
+        dict(domain=[domain], outbound="Direct"),
         dict(ip_is_private=True, outbound="Direct"),
         # CONNECT and SOCKS5H already provide a hostname. Only inspect the
         # first packets of web traffic for which no hostname is available.

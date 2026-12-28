@@ -101,7 +101,8 @@ def run():
     with tempfile.TemporaryDirectory() as td:
         m.STATE = Path(td)
         m.LEDGER = m.STATE / "ledger.json"
-        st = m.initialize(cfg, True)
+        m.bootstrap(cfg, True)
+        st = m.initialize(cfg)
         assert m.existing() and m.counters()["client"] == 0
         with socket.socket() as ctrl:
             ctrl.bind(("127.0.0.1", 16083))
@@ -170,6 +171,22 @@ def run():
         assert m.counters()["client"] == 0
         print("PASS UTC month rollover")
         assert m.counters()["wire"] == 0
+        with patch.object(m, "counters", side_effect=OSError("interrupted seal")):
+            try:
+                m.seal()
+            except OSError as exc:
+                assert str(exc) == "interrupted seal"
+            else:
+                raise AssertionError("Expected seal interruption")
+        assert m.load(m.LEDGER)["sealing"]
+        input_list = f"list chain inet {TABLE} input"
+        assert "edge-meter-seal" in m.nft(input_list)
+        m.block_clients(retry=True)
+        assert m.nft(input_list).count("edge-meter-seal") == 1
+        m.initialize(cfg)
+        assert "edge-meter-seal" not in m.nft(input_list)
+        assert m.counters()["client"] == 0
+        print("PASS interrupted seal, same kernel, single drop set removed on recovery")
         m.seal()
         st = m.reset(cfg, "live", m.month(), dict(client=0, wire=cfg["wire_bytes"] - 100), True)
         m.nft(

@@ -3,6 +3,7 @@
 import concurrent.futures as cf
 import hashlib
 import http.client
+import math
 import os
 import re
 import secrets
@@ -12,6 +13,7 @@ import ssl
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -32,6 +34,10 @@ DENY = (
     "live.com",
     "appleid.apple.com",
     "paypal.com",
+    "stripe.com",
+    "alipay.com",
+    "googleusercontent.com",
+    "cn",
     "home.arpa",
     "internal",
     "local",
@@ -40,10 +46,43 @@ DENY = (
     "invalid",
     "onion",
 )
-LIMIT = 65536
+LIMIT = 8192
+TIMEOUT = 4
+SENSITIVE = re.compile(
+    r"(?:^|[^a-z0-9])(?:login|logout|log[-_]?in|sign[-_]?(?:in|up|out)|accounts?|"
+    r"auth\w*|oauth\d*|api\d*|sso|oidc|saml|identity|idp|sessions?|tokens?|keys?|"
+    r"secrets?|verify|private|callback|password|admin|dashboard|profile|payments?|"
+    r"pay|checkout|billing|orders?|cart|wallet|bank\w*|graphql|subscriptions?)"
+    r"(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+STATIC_PATH = re.compile(
+    r"/(?:[a-zA-Z0-9_-]{1,32}/){0,4}[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,62}"
+    r"\.(?:txt|css|js|gif|ico|png|jpe?g|webp|woff2?)",
+    re.IGNORECASE,
+)
+STATIC_TYPES = frozenset(
+    (
+        "text/plain",
+        "text/css",
+        "text/javascript",
+        "application/javascript",
+        "image/gif",
+        "image/x-icon",
+        "image/vnd.microsoft.icon",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "font/woff",
+        "font/woff2",
+    )
+)
 
 
 def approved(url):
+    # urlsplit silently strips whitespace and empty query/fragment delimiters.
+    if not isinstance(url, str) or len(url) > 420 or re.search(r"[^!-~]|[?#]", url):
+        raise ValueError("Expected a public HTTPS object without URL parameters")
     u = urlsplit(url)
     h = u.hostname or ""
     if (
@@ -54,22 +93,11 @@ def approved(url):
         or u.netloc != h
         or u.query
         or u.fragment
-        or not re.fullmatch(r"/[a-zA-Z0-9_./~-]{0,158}", u.path)
+        or len(u.path) > 159
+        or (u.path not in ("/", "/generate_204") and not STATIC_PATH.fullmatch(u.path))
         or ".." in u.path
         or any(h == d or h.endswith("." + d) for d in DENY)
-        or h.split(".")[0]
-        in (
-            "login",
-            "account",
-            "accounts",
-            "auth",
-            "oauth",
-            "api",
-            "sso",
-            "payment",
-            "bank",
-            "admin",
-        )
+        or SENSITIVE.search(h + u.path)
     ):
         raise ValueError("Only an approved public HTTPS object on the standard port is supported")
     return h, u.path
@@ -85,8 +113,11 @@ def network_key(tag):
                 parts.append(s.getsockname()[0])
         except OSError:
             pass
+    if len(parts) == 1:
+        # No usable source address. Never revive a decision keyed by the tag alone.
+        return None
     args = (
-        ["route.exe", "PRINT", "-4"]
+        [str(Path(os.environ["SystemRoot"]) / "System32" / "route.exe"), "PRINT", "-4"]
         if os.name == "nt"
         else (
             ["route", "-n", "get", "default"]
@@ -120,13 +151,21 @@ class Cache:
         self.db.commit()
 
     def key(self, network, url):
-        return hashlib.blake2s(network + url.encode(), key=self.salt).digest()
+        # Don't reuse approvals from earlier, less restrictive probe policies.
+        return hashlib.blake2s(b"v2\0" + network + b"\0" + url.encode(), key=self.salt).digest()
+
+    def invalidate_direct(self, keys):
+        with self.db:
+            self.db.executemany("DELETE FROM choices WHERE k=? AND direct=1", ((k,) for k in keys))
 
     def get(self, k, at):
         row = self.db.execute(
             "SELECT direct, expires, errors FROM choices WHERE k=?", (k,)
         ).fetchone()
-        return row if row and row[1] > at else None
+        if row and row[0] in (0, 1) and isinstance(row[1], int):
+            if at < row[1] <= at + (1800 if row[0] else 21600):
+                return row
+        return None
 
     def put(self, k, direct, reason, at):
         prior = self.db.execute("SELECT errors FROM choices WHERE k=?", (k,)).fetchone()
@@ -149,11 +188,104 @@ class Cache:
         self.db.close()
 
 
+def _read_object(r):
+    if r.status not in (200, 204) or any(
+        r.getheader(name) is not None
+        for name in (
+            "cf-mitigated",
+            "Location",
+            "Refresh",
+            "Set-Cookie",
+            "WWW-Authenticate",
+            "Content-Range",
+            "Transfer-Encoding",
+        )
+    ):
+        return None, "blocked"
+    control = r.getheader("Cache-Control", "").lower()
+    vary = r.getheader("Vary", "").strip().lower()
+    if (
+        any(token in control for token in ("private", "no-store", "no-cache"))
+        or re.search(r"\bmax-age\s*=\s*0\b", control)
+        or vary not in ("", "accept-encoding")
+        or r.getheader("Pragma", "").lower() == "no-cache"
+    ):
+        return None, "blocked"
+    if r.getheader("Content-Encoding", "identity").strip().lower() != "identity":
+        return None, "mismatch"
+    length = r.getheader("Content-Length")
+    if r.status == 204:
+        if length not in (None, "0"):
+            return None, "mismatch"
+        return (204, "", b""), None
+    mime = r.getheader("Content-Type", "").partition(";")[0].strip().lower()
+    if mime not in STATIC_TYPES:
+        return None, "blocked"
+    # No unbounded bodies, ambiguous framing, compression or truncated successes.
+    if not length or not re.fullmatch(r"[1-9][0-9]{0,3}", length) or int(length) > LIMIT:
+        return None, "mismatch"
+    body = r.read(int(length))
+    if len(body) != int(length):
+        return None, "mismatch"
+    lower = body.lower()
+    if b"<" in lower and re.search(rb"<\s*(?:!doctype|html|head|body|form|script)\b", lower):
+        return None, "blocked"
+    if any(
+        marker in lower
+        for marker in (
+            b"cf-challenge",
+            b"challenge-platform",
+            b"captcha",
+            b"not available in your",
+            b"access denied",
+            b"unavailable for legal reasons",
+            b"geo-blocked",
+            b"geoblocked",
+            b"not available in this",
+            b"your region",
+            b"your country",
+            b"forbidden",
+            b"please sign in",
+            b"please log in",
+            b"unauthorized",
+            b"not found",
+            b"error 403",
+            b"too many requests",
+            b"service unavailable",
+            b"request blocked",
+            "所在地区".encode(),
+            "所在区域".encode(),
+            "禁止访问".encode(),
+            "拒绝访问".encode(),
+            "请登录".encode(),
+            "验证码".encode(),
+        )
+    ):
+        return None, "blocked"
+    return (200, mime, hashlib.sha256(body).digest()), None
+
+
+def _interrupt(sock):
+    # A socket's per-read timeout alone cannot stop a trickling body.
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def probe(port, host, path, ctx):
-    c = http.client.HTTPSConnection("127.0.0.1", port, timeout=4, context=ctx)
+    c = http.client.HTTPSConnection("127.0.0.1", port, timeout=TIMEOUT, context=ctx)
     c.set_tunnel(host, 443)
+    timer = None
     try:
         start = time.monotonic()
+        c.connect()
+        remaining = TIMEOUT - (time.monotonic() - start)
+        if remaining <= 0:
+            return None, "failure"
+        timer = threading.Timer(remaining, _interrupt, (c.sock,))
+        timer.daemon = True
+        timer.start()
         c.request(
             "GET",
             path,
@@ -163,38 +295,17 @@ def probe(port, host, path, ctx):
                 "Connection": "close",
             },
         )
-        r = c.getresponse()
-        ms = round((time.monotonic() - start) * 1000)
-        if r.status not in (200, 204) or r.getheader("cf-mitigated") or r.getheader("Location"):
-            return None, "blocked"
-        if r.getheader("Content-Encoding", "identity").lower() != "identity":
-            return None, "mismatch"
-        if int(r.getheader("Content-Length", "0")) > LIMIT:
-            return None, "mismatch"
-        b = r.read(LIMIT + 1)
-        if len(b) > LIMIT or (r.status == 200 and not b):
-            return None, "mismatch"
-        if any(
-            p in b.lower()
-            for p in (
-                b"cf-challenge",
-                b"challenge-platform",
-                b"captcha",
-                b"not available in your",
-                b"access denied",
-                b"unavailable for legal reasons",
-                b"geo-blocked",
-            )
-        ):
-            return None, "blocked"
-        return (
-            r.status,
-            r.getheader("Content-Type", "").split(";")[0],
-            hashlib.sha256(b).digest(),
-        ), ms
+        with c.getresponse() as r:
+            ms = round((time.monotonic() - start) * 1000)
+            obj, reason = _read_object(r)
+        if time.monotonic() - start >= TIMEOUT:
+            return None, "failure"
+        return obj, reason or ms
     except (OSError, ValueError, http.client.HTTPException):
         return None, "failure"
     finally:
+        if timer is not None:
+            timer.cancel()
         c.close()
 
 
@@ -206,8 +317,12 @@ def decide(samples):
             return False, a[1]
         if b[0] is None:
             return False, b[1]
-        if a[0] != b[0]:
+        if a[0] != b[0] or a[0] != samples[0][0][0]:
             return False, "mismatch"
+        if not all(
+            isinstance(ms, (int, float)) and math.isfinite(ms) and ms >= 0 for ms in (a[1], b[1])
+        ):
+            return False, "failure"
     d, p = zip(*[(a[1], b[1]) for a, b in samples])
     good = all(a < b for a, b in zip(d, p)) and statistics.median(p) - statistics.median(d) >= max(
         25, statistics.median(p) * 0.15
@@ -215,19 +330,26 @@ def decide(samples):
     return (True, "fast") if good else (False, "slow")
 
 
-def measure(url, direct, proxy):
+def measure(url, direct, proxy, cancel=None):
     host, path = approved(url)
+    if cancel is not None and cancel.is_set():
+        return False, "failure"
     ctx = ssl.create_default_context()
     pairs = []
     with cf.ThreadPoolExecutor(2) as pool:
         for _ in range(3):
+            if cancel is not None and cancel.is_set():
+                return False, "failure"
             a, b = [pool.submit(probe, port, host, path, ctx) for port in (direct, proxy)]
             pair = (a.result(), b.result())
             if pair[0][0] is None:
                 return False, pair[0][1]
             if pair[1][0] is None:
                 return False, pair[1][1]
-            if pair[0][0] != pair[1][0]:
+            if pair[0][0] != pair[1][0] or (pairs and pair[0][0] != pairs[0][0][0]):
                 return False, "mismatch"
+            if pair[0][1] >= pair[1][1]:
+                # Three outright wins are required. No further traffic can rescue this sample.
+                return False, "slow"
             pairs.append(pair)
     return decide(pairs)

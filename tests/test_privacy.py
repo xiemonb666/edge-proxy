@@ -60,8 +60,8 @@ class PrivacyTests(unittest.TestCase):
             self.assertNotIn(self.guest["TOKEN"], data, name)
 
     def test_clients_verify_tls_and_do_not_share_passwords(self):
-        for prefix, cred in [("", self.owner), ("device-phone-", self.guest)]:
-            for name in ("profile.yaml", "lite.yaml"):
+        for prefix, cred in [("", self.owner), ("device-phone.", self.guest)]:
+            for name in ("profile.yaml", "lite.yaml", "private.yaml", "private-lite.yaml"):
                 profile = yaml.safe_load(self.files[prefix + name])
                 self.assertFalse(profile["allow-lan"])
                 self.assertEqual(profile["bind-address"], "127.0.0.1")
@@ -127,6 +127,29 @@ class PrivacyTests(unittest.TestCase):
                 privacy.context(self.cfg, bad)
         with self.assertRaises(ValueError):
             privacy.context({**self.cfg, "domain": "other.example.org"}, key)
+
+    def test_device_names_cannot_overlap_format_suffixes(self):
+        devices = {"phone": self.guest, "phone-private": generate.credentials()}
+        files, front, _ = generate.rendered(self.cfg, self.owner, devices)
+        labels = [k for k in files if k.startswith("device-")]
+        self.assertEqual(len(labels), 14)
+        for name, identity in devices.items():
+            own = [s for s in labels if s.startswith("device-" + name + ".")]
+            self.assertEqual(len(own), 7)
+            for key in own:
+                body = files[key]
+                if isinstance(body, bytes):
+                    body = base64.b64decode(body).decode()
+                for kind in ["HY", "AT"]:
+                    self.assertIn(identity[kind], body)
+                    self.assertNotIn(self.owner[kind], body)
+                    for other, c in devices.items():
+                        if other != name:
+                            self.assertNotIn(c[kind], body)
+                self.assertEqual(front.count("file /etc/edge-proxy/" + key + " "), 1)
+        bad = {**self.guest, "HY": "bad"}
+        with self.assertRaises(ValueError):
+            generate.rendered(self.cfg, self.owner, {"phone": bad})
 
     def test_device_order_and_dispatch(self):
         users = {"tablet": self.guest, "laptop": generate.credentials()}

@@ -1,8 +1,13 @@
 """Verify that cache refresh and dial failures only update future route choices."""
 
+import concurrent.futures
+import http.client
+import io
 import queue
+import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import closing
@@ -11,6 +16,479 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client"))
 import smart
+import decisions
+from profiles import make
+
+
+HOST = "static.example.org"
+URL = "https://" + HOST + "/check.txt"
+
+
+class PolicyTest(unittest.TestCase):
+    def test_approved_objects(self):
+        self.assertEqual(decisions.approved(URL), (HOST, "/check.txt"))
+        for location in (
+            "cdn.login.example.org/check.txt",
+            "sso-us.example.org/check.txt",
+            "assets.example.org/oauth2/a.css",
+            "files.example.org/pay/ok.png",
+            "static.example.org/checkout",
+            "static.example.org/login.txt",
+            "static.example.org/subscription/key.txt",
+            "static.example.org/get.php",
+            "static.example.org/video.json",
+            "static.example.org/check.txt?",
+            "static.example.org/check.txt#",
+            "static.example.org/\na.txt",
+            "static.example.org/./check.txt",
+            "static.example.org//check.txt",
+            "static.example.org/check.txt?k=test",
+            "static.example.org:443/a.txt",
+            "foo.example.cn/check.txt",
+            "static.local/a.txt",
+        ):
+            with self.subTest(location=location), self.assertRaises(ValueError):
+                decisions.approved("https://" + location)
+
+    def test_exact_tcp443_only_after_protected_rules(self):
+        source = make(dict(domain="edge.example.org", ipv4="192.0.2.1", label="Lab"), lite=True)
+        source["rules"].insert(0, "DOMAIN-SUFFIX,special.example.org,Lab")
+        before = source["rules"].copy()
+        with patch.object(smart, "port", side_effect=[10101, 10102, 10103]):
+            cfg, groups, gw, _ = smart.plan(source, [URL], 10100, None)
+        extra = [rule for rule in cfg["rules"] if rule not in before]
+        self.assertEqual(source["rules"], before)
+        self.assertEqual([rule for rule in cfg["rules"] if rule not in extra], before)
+        self.assertEqual(cfg["rule-providers"], smart.rulesets())
+        self.assertEqual(cfg["proxy-groups"][-1]["proxies"], [gw, "DIRECT"])
+        self.assertEqual(len(extra), 2)
+        for rule in extra:
+            self.assertIn(f"(DOMAIN,{HOST}),(NETWORK,TCP),(DST-PORT,443)", rule)
+            self.assertTrue(rule.endswith(")," + groups[HOST]))
+        self.assertIn("(RULE-SET,SitesWorld)", extra[0])
+        self.assertLess(cfg["rules"].index("RULE-SET,SitesCN,DIRECT"), cfg["rules"].index(extra[0]))
+        self.assertLess(cfg["rules"].index("RULE-SET,IPCN,DIRECT"), cfg["rules"].index(extra[1]))
+        for host in (
+            "edge.example.org",
+            "assets.special.example.org",
+            "perplexity.ai",
+            "files.pythonhosted.org",
+            "claude.com",
+            "cdn.huggingface.co",
+        ):
+            with (
+                self.subTest(host=host),
+                patch.object(smart, "port", side_effect=[10101, 10102, 10103]),
+                self.assertRaises(ValueError),
+            ):
+                smart.plan(source, ["https://" + host + "/check.txt"], 10100, None)
+
+    def test_observer_ignores_non_target_traffic_and_probe_success(self):
+        failed, used = queue.Queue(), queue.Queue()
+        event = (
+            b'level=info msg="[TCP] local --> static.example.org:443 match AND using opt-a[Lab]"'
+        )
+        error = b'level=warning msg="[TCP] dial opt-a (match AND) local --> static.example.org:443 error: refused"'
+        smart._observe(
+            [
+                event,
+                error,
+                event.replace(b"opt-a", b"DIRECT"),
+                event.replace(b"static.", b"sub.static."),
+                event.replace(b"TCP", b"UDP"),
+                error.replace(b"443", b"4430"),
+                error.replace(b"opt-a", b"Lab"),
+            ],
+            {HOST: "opt-a"},
+            failed,
+            used,
+        )
+        self.assertEqual(list(smart._events(used)), [HOST])
+        self.assertEqual(list(smart._events(failed)), [HOST])
+
+    def test_unknown_network(self):
+        with (
+            patch.object(decisions.socket, "socket", side_effect=OSError),
+            patch.object(decisions.subprocess, "check_output") as route,
+        ):
+            self.assertIsNone(decisions.network_key("same tag"))
+            route.assert_not_called()
+
+
+class ProbeTest(unittest.TestCase):
+    @staticmethod
+    def response(data=b"public", status=200, **headers):
+        fields = {"Content-Length": str(len(data)), "Content-Type": "text/plain", **headers}
+        response = Mock(status=status)
+        response.getheader.side_effect = fields.get
+        response.read.side_effect = io.BytesIO(data).read
+        return response
+
+    def test_static_only(self):
+        for headers in (
+            {"Content-Type": "text/html"},
+            {"Content-Type": "application/json"},
+            {"Content-Length": "0"},
+            {"Content-Length": "7"},
+            {"Content-Length": "-1"},
+            {"Content-Length": "6, 6"},
+            {"Content-Length": None},
+            {"Content-Length": "8193"},
+            {"Transfer-Encoding": "chunked"},
+            {"Set-Cookie": "id=example"},
+            {"Location": "/login"},
+            {"Refresh": "0"},
+            {"cf-mitigated": "challenge"},
+            {"Content-Encoding": "gzip"},
+            {"Cache-Control": "private"},
+            {"Cache-Control": "public, no-store"},
+            {"Vary": "Cookie"},
+        ):
+            with self.subTest(headers=headers):
+                response = self.response(**headers)
+                self.assertIsNone(decisions._read_object(response)[0])
+                if headers.get("Content-Length") == "8193":
+                    response.read.assert_not_called()
+        for status in (206, 302, 401, 403, 404, 429, 451, 503):
+            self.assertIsNone(decisions._read_object(self.response(status=status))[0])
+        for data in (b"<HTML>OK", b"ACCESS DENIED", b"Please SIGN IN", "所在地区".encode()):
+            self.assertIsNone(decisions._read_object(self.response(data))[0])
+        self.assertEqual(decisions._read_object(self.response())[0][:2], (200, "text/plain"))
+        self.assertEqual(decisions._read_object(self.response(b"", 204))[0][0], 204)
+        self.assertIsNone(decisions._read_object(self.response(b"body", 204))[0])
+
+    def test_three_parallel_pairs_or_early_stop(self):
+        for values, expected, rounds in (
+            ([("one", 40, 110)] * 3, (True, "fast"), 3),
+            ([("one", 110, 110)], (False, "slow"), 1),
+            ([("one", 40, 110), ("two", 40, 110)], (False, "mismatch"), 2),
+        ):
+            calls = {1: 0, 2: 0}
+            barrier = threading.Barrier(2, timeout=2)
+
+            def reply(port, host, path, ctx):
+                barrier.wait()
+                index = calls[port]
+                calls[port] += 1
+                return values[index][0], values[index][port]
+
+            with (
+                patch.object(decisions, "probe", side_effect=reply),
+                patch.object(decisions.ssl, "create_default_context"),
+            ):
+                self.assertEqual(decisions.measure(URL, 1, 2), expected)
+            self.assertEqual(calls, {1: rounds, 2: rounds})
+
+    def test_cancel_during_pair(self):
+        stop = threading.Event()
+
+        def reply(port, host, path, ctx):
+            stop.set()
+            return "same", 40 if port == 1 else 110
+
+        with (
+            patch.object(decisions, "probe", side_effect=reply) as probe,
+            patch.object(decisions.ssl, "create_default_context"),
+        ):
+            self.assertEqual(decisions.measure(URL, 1, 2, stop), (False, "failure"))
+            self.assertEqual(probe.call_count, 2)
+
+    def test_no_approval_for_dynamic_or_invalid_results(self):
+        ok = (("one", 40), ("one", 110))
+        changed = (("two", 40), ("two", 110))
+        self.assertEqual(decisions.decide([ok, changed, ok]), (False, "mismatch"))
+        self.assertFalse(decisions.decide([(("one", -1), ("one", 150))] * 3)[0])
+
+    def test_anonymous_get_and_timeout(self):
+        with (
+            patch.object(decisions.http.client, "HTTPSConnection") as connect,
+            patch.object(decisions.threading, "Timer") as timer,
+        ):
+            client = connect.return_value
+            client.getresponse.return_value.__enter__.return_value = self.response()
+            context = object()
+            obj, elapsed = decisions.probe(10001, HOST, "/check.txt", context)
+            self.assertEqual(obj[:2], (200, "text/plain"))
+            self.assertGreaterEqual(elapsed, 0)
+            connect.assert_called_once_with("127.0.0.1", 10001, timeout=4, context=context)
+            client.set_tunnel.assert_called_once_with(HOST, 443)
+            self.assertEqual(client.request.call_args.args, ("GET", "/check.txt"))
+            self.assertEqual(
+                set(client.request.call_args.kwargs["headers"]),
+                {"Accept-Encoding", "User-Agent", "Connection"},
+            )
+            timer.return_value.cancel.assert_called_once()
+            client.close.assert_called_once()
+            client.getresponse.side_effect = TimeoutError()
+            self.assertEqual(decisions.probe(10001, HOST, "/check.txt", context), (None, "failure"))
+            self.assertEqual(client.close.call_count, 2)
+
+
+class SupervisorTest(unittest.TestCase):
+    """Deterministic clock and futures. No sockets, actual sleeps or subprocesses."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / "routes.sqlite3"
+        self.cache = smart.Cache(self.db)
+        self.addCleanup(self.cache.close)
+        self.clock = 0
+        self.start = int(time.time())
+        self.net = b"network-A"
+        self.key = self.cache.key(self.net, URL)
+        self.activity = queue.Queue()
+        self.failures = queue.Queue()
+        self.jobs = []
+        self.choices = []
+        self.updates = []
+        self.select = Mock()
+
+    def warm(self, remaining=30):
+        self.cache.put(self.key, True, "fast", self.start - 1800 + remaining)
+
+    def run_ticks(self, steps, urls=(URL,), active_only=False, once=False):
+        groups = {smart.approved(url)[0]: f"opt-{i}" for i, url in enumerate(urls)}
+        core = Mock()
+        core.poll.side_effect = [None] * len(steps) + [0]
+        actions = iter(steps)
+        clock = Mock()
+        clock.monotonic.side_effect = lambda: self.clock
+        clock.time.side_effect = lambda: self.start + self.clock
+
+        def submit(fn, url, direct, proxy, cancel):
+            self.assertIs(fn, smart.measure)
+            self.assertTrue(all(job[3].done() for job in self.jobs))
+            result = concurrent.futures.Future()
+            self.jobs.append((self.clock, url, cancel, result))
+            return result
+
+        def sleep(delay):
+            advance, action = next(actions)
+            self.clock += advance
+            if action:
+                action()
+
+        def update(controller, secret, tag, choice):
+            self.choices.append(choice)
+            self.updates.append((self.clock, tag, choice))
+            self.select(tag, choice)
+
+        clock.sleep.side_effect = sleep
+        with (
+            patch.object(smart, "time", clock),
+            patch.object(smart, "network_key", side_effect=lambda label: self.net),
+            patch.object(smart, "select", side_effect=update),
+            patch.object(smart.cf, "ThreadPoolExecutor") as pool,
+            patch("builtins.print"),
+        ):
+            pool.return_value.__enter__.return_value.submit.side_effect = submit
+
+            def run():
+                smart.supervise(
+                    core,
+                    {"secret": "test"},
+                    groups,
+                    "Lab",
+                    (1, 2, 3),
+                    urls,
+                    self.failures,
+                    self.cache,
+                    "auto",
+                    once,
+                    self.activity if active_only else None,
+                )
+
+            if once:
+                run()
+            else:
+                with self.assertRaisesRegex(RuntimeError, "Core exited"):
+                    run()
+                self.assertEqual(core.poll.call_count, len(steps) + 1)
+                core.terminate.assert_not_called()
+                core.kill.assert_not_called()
+
+    def finish(self):
+        self.jobs[-1][3].set_result((True, "fast"))
+
+    def test_expired_inflight_cannot_overwrite_actual_failure(self):
+        self.warm(remaining=1)
+        self.run_ticks(
+            [(2, None), (1, lambda: self.failures.put(HOST)), (1, self.finish), (1, None)]
+        )
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertTrue(self.jobs[0][2].is_set())
+        self.assertEqual(self.cache.get(self.key, self.start + 5)[0], 0)
+
+    def test_completion_and_failure_same_tick(self):
+        def conflict():
+            self.finish()
+            self.failures.put(HOST)
+            self.failures.put(HOST)
+
+        self.warm()
+        self.run_ticks([(1, conflict), (1, None)])
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertEqual(self.cache.get(self.key, self.start + 2)[2], 1)
+
+    def test_leave_and_return_to_same_network_discards_pending(self):
+        original = self.net
+        other = self.cache.key(b"network-B", URL)
+        self.cache.put(other, True, "fast", self.start)
+        self.warm()
+        for _ in range(2):
+            self.activity.put(HOST)
+        self.run_ticks(
+            [
+                (10, lambda: setattr(self, "net", b"network-B")),
+                (10, lambda: setattr(self, "net", original)),
+                (1, self.finish),
+                (1, None),
+            ],
+            active_only=True,
+        )
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertTrue(self.jobs[0][2].is_set())
+        self.assertEqual(len(self.jobs), 1)
+        for key in (self.key, other):
+            self.assertIsNone(self.cache.get(key, self.start + self.clock))
+
+    def test_network_change_before_regular_poll(self):
+        def swap():
+            self.net = b"network-B"
+            self.finish()
+
+        self.run_ticks([(1, swap), (1, None)])
+        self.assertFalse(self.choices)
+        self.assertTrue(self.jobs[0][2].is_set())
+        self.assertIsNone(self.cache.get(self.key, self.start + 2))
+
+    def test_missing_network_has_no_active_probe_or_cache_hit(self):
+        self.warm()
+        self.net = None
+        self.run_ticks([(1, None)], once=True)
+        self.assertFalse(self.jobs)
+        self.assertFalse(self.choices)
+
+    def test_idle_expiry_and_no_renewal(self):
+        self.warm(remaining=2)
+        self.activity.put("unrelated.example.org")
+        self.activity.put(HOST)
+        self.run_ticks(
+            [(3, None), (301, lambda: self.activity.put(HOST)), (1, None)], active_only=True
+        )
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertFalse(self.jobs)
+
+    def test_two_recent_connections_trigger_once(self):
+        self.activity.put(HOST)
+        self.run_ticks(
+            [(1, lambda: self.activity.put(HOST)), (1, self.finish), (1, None)], active_only=True
+        )
+        self.assertEqual([job[0] for job in self.jobs], [1])
+        self.assertEqual(self.choices, ["DIRECT"])
+        for text in (HOST, URL, "/check.txt", "network-A"):
+            self.assertNotIn(text.encode(), self.db.read_bytes())
+
+    def test_cold_hosts_not_queued_rate_limit(self):
+        urls = (URL, "https://asset.example.org/a.txt", "https://asset2.example.org/b.txt")
+        self.run_ticks(
+            [
+                (1, self.finish),
+                (3, None),
+                (1, None),
+                (8, None),
+                (1, self.finish),
+                (1, self.finish),
+                (1, None),
+            ],
+            urls=urls,
+            once=True,
+        )
+        self.assertEqual([job[0] for job in self.jobs], [0, 5, 14])
+        self.assertEqual(self.choices, ["DIRECT"] * 3)
+
+    def test_probe_exception_degrades_and_backs_off(self):
+        def error():
+            self.jobs[-1][3].set_exception(OSError("unavailable"))
+
+        self.warm()
+        self.run_ticks([(1, error), (7, None), (3, None)])
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(self.cache.get(self.key, self.start + 10)[0], 0)
+
+    def test_lost_direct_ack_forces_gateway_even_when_previously_off(self):
+        self.warm()
+        self.select.side_effect = [TimeoutError(), None]
+        self.run_ticks([(1, None)] * 5)
+        self.assertEqual(self.updates, [(0, "opt-0", "DIRECT"), (0, "opt-0", "Lab")])
+        self.assertFalse(self.jobs)
+
+    def test_unreachable_selector_does_not_block_other_rollbacks(self):
+        second = "https://asset.example.org/a.txt"
+        self.warm()
+        self.cache.put(self.cache.key(self.net, second), True, "fast", self.start)
+
+        def controller(tag, choice):
+            if tag == "opt-1" and choice == "DIRECT":
+                raise RuntimeError("Local selector update failed")
+            if tag == "opt-0" and choice == "Lab":
+                raise http.client.BadStatusLine("unavailable")
+
+        self.select.side_effect = controller
+        self.run_ticks([(1, self.finish)] + [(1, None)] * 61, urls=(URL, second))
+        self.assertEqual(self.choices[:2], ["DIRECT", "DIRECT"])
+        self.assertEqual(
+            [t for t, tag, c in self.updates if c == "Lab" and tag == "opt-0"],
+            [0, 1, 3, 7, 15, 31, 61],
+        )
+        self.assertEqual([t for t, tag, c in self.updates if c == "Lab" and tag == "opt-1"], [0])
+        self.assertEqual(len(self.jobs), 1)
+        self.assertTrue(self.jobs[0][2].is_set())
+
+    def test_cache_read_error_cancels_pending_and_never_reuses_direct(self):
+        self.warm()
+        responses = [(1, self.start + 30, 0), sqlite3.OperationalError("database is locked")]
+        with patch.object(self.cache, "get", side_effect=responses) as read:
+            self.run_ticks([(1, None), (1, self.finish)] + [(1, None)] * 6)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertEqual(len(self.jobs), 1)
+        self.assertTrue(self.jobs[0][2].is_set())
+
+    def test_cache_write_error_on_completed_probe_reverts_existing_direct(self):
+        self.warm()
+        with patch.object(self.cache, "put", side_effect=sqlite3.OperationalError("disk full")):
+            self.run_ticks([(1, self.finish), (1, None), (1, None)])
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertTrue(self.jobs[0][2].is_set())
+
+    def test_failed_gateway_ack_on_expiry_is_retried(self):
+        self.warm(remaining=1)
+        self.select.side_effect = [None, ConnectionResetError(), TimeoutError(), None]
+        self.run_ticks([(1, None)] * 5, active_only=True)
+        self.assertEqual(self.choices, ["DIRECT", "Lab", "Lab", "Lab"])
+        self.assertFalse(self.jobs)
+
+    def test_network_change_with_locked_cache_does_not_revive_direct(self):
+        self.warm()
+        other = b"network-B"
+        self.cache.put(self.cache.key(other, URL), True, "fast", self.start)
+        with patch.object(
+            self.cache, "invalidate_direct", side_effect=sqlite3.OperationalError("locked")
+        ):
+            self.run_ticks([(10, lambda: setattr(self, "net", other)), (1, self.finish), (10, None)])
+        self.assertEqual(self.choices, ["DIRECT", "Lab"])
+        self.assertEqual(len(self.jobs), 1)
+        self.assertTrue(self.jobs[0][2].is_set())
+
+    def test_once_reports_cache_fault_without_waiting_for_core(self):
+        with (
+            patch.object(self.cache, "get", side_effect=sqlite3.OperationalError("locked")),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            self.run_ticks([(1, None)], once=True)
 
 
 class BackgroundTest(unittest.TestCase):

@@ -62,14 +62,43 @@ def device_id(name):
 
 def rendered(cfg, auth, devices=None):
     validate(cfg)
-    if any(not re.fullmatch("[A-Za-z0-9_-]{43}", auth[k]) for k in ("HY", "AT", "TOKEN")):
-        raise ValueError("Invalid secret format")
+    if devices and len(devices) > 64:
+        raise ValueError("Too many device profiles")
+    for identity in (auth, *(devices or {}).values()):
+        if any(not re.fullmatch("[A-Za-z0-9_-]{43}", identity[k]) for k in ("HY", "AT", "TOKEN")):
+            raise ValueError("Invalid secret format")
 
-    def yaml(lite):
-        return render(make(cfg, lite)).replace("@HY@", auth["HY"]).replace("@AT@", auth["AT"])
-
+    # Serialize four YAML and two JSON templates once per configuration.
+    # Credentials are URL-safe, fixed-length strings. The templates hold
+    # placeholders, never another account's secrets.
     def sb(tun):
-        return json.dumps(native(cfg, auth, tun), ensure_ascii=False, separators=(",", ":"))
+        markers = {"HY": "@HY@", "AT": "@AT@"}
+        return json.dumps(native(cfg, markers, tun), ensure_ascii=False, separators=(",", ":"))
+
+    templates = {
+        "profile.yaml": render(make(cfg)),
+        "lite.yaml": render(make(cfg, True)),
+        "private.yaml": render(make(cfg, private=True)),
+        "private-lite.yaml": render(make(cfg, True, private=True)),
+        "native.json": sb(True),
+        "mixed.json": sb(False),
+    }
+    # Equal-length subscription bodies add no bytes to user traffic.
+    # Headers and the underlying network records can still differ.
+    def size(text):
+        return len(text.encode("utf8")) + (43 - len("@HY@")) * (text.count("@HY@") + text.count("@AT@"))
+
+    target = (max(map(size, templates.values())) + 1023) // 1024 * 1024
+    for name, content in templates.items():
+        left = target - size(content)
+        if left:
+            templates[name] += " " * (left - 1) + "\n"
+
+    def profiles_for(identity):
+        result = {name: body.replace("@HY@", identity["HY"]).replace("@AT@", identity["AT"])
+                  for name, body in templates.items()}
+        result["urls.txt"] = share_links(cfg, identity)
+        return result
 
     front = (SOURCE / "assets/haproxy.cfg.in").read_text(encoding="utf8")
     if cfg.get("_ech_public"):
@@ -89,19 +118,16 @@ def rendered(cfg, auth, devices=None):
         front = front.replace("@" + k + "@", v)
     payloads = {
         "usage.map": f"up 0\ndown 0\ntotal {cfg['client_bytes']}\n",
-        "profile.yaml": yaml(False),
-        "lite.yaml": yaml(True),
-        "native.json": sb(True),
-        "mixed.json": sb(False),
-        "urls.txt": share_links(cfg, auth),
         "index.html": site,
+        **profiles_for(auth),
     }
-    if max(len(d if isinstance(d, bytes) else d.encode("utf8")) for d in payloads.values()) > 18000:
+    largest = max(len(d if isinstance(d, bytes) else d.encode("utf8")) for d in payloads.values())
+    if largest > 20480:
+        front = front.replace("    tune.bufsize 24576", "    tune.bufsize 32768", 1)
+    if largest > 28672:
         raise ValueError("Response too large for in-memory serving")
     sb = server(cfg, auth)
     if devices:
-        if len(devices) > 64:
-            raise ValueError("Too many device profiles")
         entries = [("owner", auth)] + sorted(devices.items())
         unique = {c[k] for _, c in entries for k in ("HY", "AT", "TOKEN")}
         if len(unique) != 3 * len(entries):
@@ -117,15 +143,10 @@ def rendered(cfg, auth, devices=None):
             prefix = ""
             if i:
                 device_id(name)
-                files, _, _ = rendered(cfg, d)
-                prefix = "device-" + name + "-"
-                payloads.update(
-                    {
-                        prefix + f: b
-                        for f, b in files.items()
-                        if f not in ("index.html", "usage.map")
-                    }
-                )
+                # The separator is excluded by device_id, so identifiers like
+                # phone and phone-private cannot share a subscription filename.
+                prefix = "device-" + name + "."
+                payloads.update({prefix + f: b for f, b in profiles_for(d).items()})
                 for item in sb["inbounds"]:
                     item["users"].append(
                         {"name": name, "password": d["HY" if item["type"] == "hysteria2" else "AT"]}

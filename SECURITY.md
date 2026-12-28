@@ -35,6 +35,10 @@
 
 TLS 进程使用 systemd 的动态身份。证书、ECH 私钥和 AnyTLS 身份摘要在服务端限制读取。身份摘要也属于机密。普通网站访问不需要安装客户端软件。TLS 进程出现故障时，常规 TLS 客户端仍可使用兼容入口，强制 ECH 的 TCP 客户端可能拒绝连接。先检查 `sudo systemctl status edge-tls` 和 `sudo proxyctl check`，不要关闭客户端的证书验证。
 
+## 更新订阅时的连接安全
+
+`sudo proxyctl refresh` 会验证传输配置、身份、证书与监听地址，默认有入口 TCP 连接就中止。只有明确可以接受长会话重连时才使用 `--drain`。它检查上传和下载总量、TCP 队列，并在 HAProxy 重载后核验新进程与证书。低流量时仍可能有正在使用的聊天、视频通话或隧道。旧进程受 [hard-stop-after](https://docs.haproxy.org/2.8/configuration.html#hard-stop-after) 的 10 分钟上限约束。需要完全避免影响现有连接时，请等所有设备空闲。此操作不会升级正在运行的协议内核。
+
 ## 流量保护如何计算
 
 - 按 UTC 自然月计算。客户端额度默认 800,000,000,000 字节，上传加下载合计。UDP 443 在外侧计量，包含协议开销、HTTP/3 网页和部分未通过认证的数据。AnyTLS 在本机经过认证后的 TCP 转发段计一次。不同协议的开销不同。
@@ -44,12 +48,15 @@ TLS 进程使用 systemd 的动态身份。证书、ECH 私钥和 AnyTLS 身份�
 - [nftables](https://netfilter.org/projects/nftables/manpage.html) 在数据包经过时执行配额。计量服务先把下一段可使用的字节上界持久化，再给内核增加可用额度。内核展示的当前额度是已发放的部分。面板展示整月上限。
 - 正常停机保存计数。突然掉电并丢失内核状态时，按最后已预留的上界保守恢复，单次可能少给最多 256 MiB 客户端额度和 512 MiB 网卡额度。崩溃期间个别上传、下载的方向分配可能近似。系统管理员手动清空规则、删除状态或回滚快照会破坏保护。
 
+v1.2 只允许安装流程在首次部署时创建账本。已有系统缺少账本会中止，避免误发新额度。若在跨月结算时中断，恢复会检查内核剩余状态以及已持久化的上界。不要通过手动改时间、删除文件或回滚快照重新取得额度。
+
 ## 检查与恢复
 
 ```bash
 sudo proxyctl check
 sudo proxyctl status
 sudo proxyctl certificate
+sudo proxyctl tls-check
 sudo proxyctl traffic
 sudo proxyctl perf
 sudo systemctl is-active edge-meter sing-box edge-tls haproxy vnstat
@@ -57,7 +64,7 @@ sudo journalctl -u edge-meter -u edge-tls -u haproxy -u sing-box --since "20 min
 ```
 
 1. **无法连接。** 先确认月度额度、域名解析、证书时间和云防火墙。客户端保持证书校验开启。仅 UDP 不通时查看 AnyTLS 备用线路。看到 403、412、429 或登录挑战时，要区分站点限制和链路故障。
-2. **续期失败。** 检查 A 和 AAAA 是否指向当前实例，公网 TCP 80 是否允许验证，是否有其他进程占用。新安装使用 `systemctl status certbot.timer` 查看定时器。可用 `sudo certbot renew --dry-run` 对使用 Certbot 的主机做演练。面板的 U 触发原工具的到期检查，F 对应 `sudo proxyctl cert`，会核对证书链、域名、有效期和公私钥后加载。参见 [Certbot 续期说明](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)。
+2. **续期失败。** 检查 A 和 AAAA 是否指向当前实例，公网 TCP 80 是否允许验证，是否有其他进程占用。新安装使用 `systemctl status certbot.timer` 查看定时器。可用 `sudo certbot renew --dry-run` 对使用 Certbot 的主机做演练。面板的 U 触发原工具的到期检查，F 对应 `sudo proxyctl cert`，会核对证书链、域名、有效期、公私钥和运行中入口的证书。内容一致时跳过重载。参见 [Certbot 续期说明](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)。
 3. **计量进程异常。** 先停止两种协议，保存当前账本和规则并检查时间同步。如果 `ledger.json` 损坏，保留现场，从可信的近期备份和云侧余量核对恢复，勿自动从零开始。恢复后运行 `sudo systemctl start edge-meter sing-box edge-tls haproxy` 和 `sudo proxyctl check`。禁止对主机执行全局清表操作。
 4. **更新失败。** 部署程序尽量恢复前一版配置和部分运行参数。软件包、队列或云端规则未必能整体回滚。可在保留计量账本和密钥的前提下重新运行前一版本的安装器。若需要退出服务，先用云防火墙关闭 443，保留 SSH，再停用服务并通过安装前的快照恢复原主机。恢复后核对同月流量和失效凭据。
 5. **只想更新展示。** 将订阅客户端刷新一次即可读到新用量。面板读取实时统计。日志、截图和反馈应删除个人标识、命令中的下载令牌及路径中的私有 URL 后再提供。

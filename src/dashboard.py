@@ -119,12 +119,15 @@ def badge(snap):
         return "服务异常", BAD
     if any(usage[k] >= usage["caps"][k] for k in ("wire", "client")):
         return "额度已用尽", BAD
+    if cert and cert.get("tcp_tls") in ("invalid", "mismatch"):
+        return "TCP 证书异常", BAD
     if cert and cert["days"] <= 7:
         return "证书即将过期", BAD
     if (
         snap["unavailable"]
         or not cert
         or not cert["synchronized"]
+        or cert.get("tcp_tls") != "match"
         or cert["days"] <= 21
         or not cert["renewal"]
     ):
@@ -235,7 +238,7 @@ def summary(cfg, s, hist, w, h):
     body.append(boxgroup("实时  /  应用连接与网卡速率", speed))
     health = [unit_line(s), machine(s)]
     if cert:
-        healthy = cert["days"] > 21 and cert["synchronized"]
+        healthy = cert["days"] > 21 and cert["synchronized"] and cert.get("tcp_tls") == "match"
         health.append(
             line(
                 "TLS ",
@@ -382,6 +385,12 @@ def maintenance(cfg, s):
     if cert:
         rows += [
             line("有效期至 ", cert["expires"], "   剩 ", cert["days"], " 天"),
+            line("本机 TCP 443  ", {
+                "match": ("证书匹配", MINT),
+                "mismatch": ("证书不匹配", BAD),
+                "invalid": ("证书验证失败", BAD),
+                "unavailable": ("监听不可用", WARM),
+            }.get(cert.get("tcp_tls"), ("尚未检测", WARM))),
             line(
                 cert["managed_by"],
                 "  ",
@@ -414,6 +423,8 @@ def maintenance(cfg, s):
                     ("已开启", MINT) if s.get("distribution") else "已关闭",
                 ),
                 line(("G ", BRIGHT), "更换安装地址   ", ("L ", BRIGHT), "查看主订阅"),
+                line(("P ", BRIGHT), "仅刷新订阅与安装包，TCP 连接活跃时取消"),
+                line(("T ", BRIGHT), "检查服务器到 ChatGPT 的 HTTPS 证书"),
             ],
         ),
         line(("TLS 1.3 + ECH 适用于兼容客户端。外部仍可见公网域名与流量规模。", MUTED)),
@@ -473,6 +484,9 @@ def operation(c, key, who, s):
 
     def run(*args, private=False, answer=""):
         p = sp.run([CLI, *args], input=answer, text=True, capture_output=True, timeout=340)
+        if p.returncode != 0 and args[0] == "tls-check" and p.stdout.strip():
+            c.print(Text(p.stdout.rstrip()))
+            return False
         if p.returncode != 0:
             msg = re.sub(r"[a-zA-Z0-9_-]{36,}", "[hidden]", p.stderr.strip())[:280]
             c.print(Text(msg or "操作未完成，请执行 sudo proxyctl check", style=BAD))
@@ -490,9 +504,12 @@ def operation(c, key, who, s):
             "4": "singbox",
             "5": "mixed",
             "6": "uri",
+            "7": "private",
+            "8": "private-lite",
             "": "auto",
         }
         c.print(Text("1 自动  2 Mihomo  3 轻量  4 sing-box TUN  5 本机代理  6 节点"))
+        c.print(Text("7 Mihomo 隐私 DNS  8 轻量隐私 DNS（未分类域名通过网关解析）"))
         val = ask("身份 " + name + "    格式 [1]   Q 取消")
         if val in options:
             args = ["link"] if name == "owner" else ["device", "link", name]
@@ -502,6 +519,9 @@ def operation(c, key, who, s):
         link(who)
     elif key == "c":
         run("check")
+    elif key == "t":
+        if confirm("通过当前服务器对 8 个 ChatGPT 公开地址做 TLS 握手，不发送账号信息。"):
+            run("tls-check")
     elif key == "a":
         name = ask("新设备别名，使用小写英文字母、数字、- 或 _，最多 24 位")
         if name and confirm("新增 " + name + " 将重载服务，活动连接可能重连。"):
@@ -527,6 +547,7 @@ def operation(c, key, who, s):
         commands = {
             "u": ("renew", "仅在需要时签发及加载证书"),
             "f": ("cert", "从证书源重新加载 TLS"),
+            "p": ("refresh", "只重载订阅前端，保留代理凭据与流量额度"),
             "b": ("restart", "重启两种协议并断开现有连接"),
         }
         if key in commands:
@@ -599,7 +620,7 @@ def main(cfg, argv, snapshot=False):
                 if (
                     key in ("c", "l")
                     or (page == 2 and key in ("x", "a"))
-                    or (page == 4 and key in ("u", "f", "b", "k", "i", "d", "g"))
+                    or (page == 4 and key in ("u", "f", "b", "k", "i", "d", "g", "p", "t"))
                 ):
                     who = roster[index] if page == 2 else "owner"
                     try:

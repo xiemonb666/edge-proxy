@@ -1,6 +1,6 @@
 # Edge Proxy
 
-[简体中文](README.md) · [Release v1.1.0](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.1.0) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
+[简体中文](README.md) · [Release v1.2.0](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.2.0) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
 
 A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. It serves Hysteria 2 over UDP and AnyTLS over TCP on port 443. The console runs over SSH. Each device can receive its own revocable subscription and both transports share a monthly data budget.
 
@@ -11,14 +11,21 @@ A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. I
 
 Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public service name. It remains visible along with the IP, packet lengths and timing. Plain URI lists and older profiles do not carry these ECH settings. Refresh an existing subscription after upgrading.
 
+## Changes in v1.2
+
+- Standard and lite Mihomo profiles try regional encrypted DNS for unclassified domains. If you prefer that these queries go through the gateway, use `sudo proxyctl link private` or `sudo proxyctl link private-lite`. Identified local networks and mainland destinations still use direct routes. Check client overrides and cached rules after refreshing.
+- `sudo proxyctl tls-check` verifies eight public service endpoints from the gateway without sending account data. The result does not establish whether a phone's TLS checks succeeded.
+- `sudo proxyctl refresh` regenerates profiles from the installed code when the TCP frontend is idle. A full software upgrade still requires the installer. `sudo proxyctl installer` now prints a checksum-verifying command by default if distribution is enabled.
+- Optional local tools support partial range recovery and opt-in background HTTPS comparisons with `--active-only`. The latter works only for explicitly selected sites and applications configured to use the separate local listener.
+
 ## Install
 
 The installer builds the standard-library TLS service using a SHA-256 checked Go 1.27.5 toolchain in a temporary directory. Use a dedicated Ubuntu Server 24.04 machine with systemd and a domain pointing directly to its public IPv4 address. An optional AAAA record must lead to a working IPv6 address on the same server. Retain SSH and console recovery access. Allow TCP 80 for HTTP-01 renewal, TCP 443 and UDP 443 in the cloud firewall. The installer changes local firewall rules and network settings. Take a snapshot before installation. Existing public services may become inaccessible.
 
-The command below downloads the v1.1.0 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
+The command below downloads the v1.2.0 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/edge-proxy-install.sh' -o "$f"; echo '67ce2f81d008c254b963e8ac6252125053e0d5540ec6c244cd9cb5e055639885  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.2.0/edge-proxy-install.sh' -o "$f"; echo '2edaef40d892f662ff8e3224ea24641fad255138ea6bb6fdaf65486fad66529e  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
 Alternatively, unpack the source archive and run `sudo bash install.sh`. For an existing installation the installer preserves credentials, settings and the monthly ledger and briefly restarts services. New installations use Certbot with a deployment hook. A certificate supplied using `--cert-chain` and `--cert-key` requires a separate renewal job maintained by the operator.

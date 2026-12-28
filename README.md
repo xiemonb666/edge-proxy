@@ -10,7 +10,8 @@
 
 ## 新版功能
 
-- [Clash Verge 和 Clash Mi 使用指南](docs/clients.md)包含完整、轻量两种配置，使用自动更新的四份 MRS 规则。首次获取规则可以通过双栈 TCP 通道完成。
+- [Clash Verge 和 Clash Mi 使用指南](docs/clients.md)介绍四种配置。标准版优先找境内 CDN，隐私版把未分类域名交给网关侧解析。两种策略都保留境内域名、IPv4 和 IPv6 直连规则。所有版本的 DNS 服务商都能看到发给自己的查询。
+- 面板新增站点证书检查与空闲更新。下载工具支持细粒度续传，后台直连校准可以只检查近期使用过的公开站点。详见[验证记录](docs/validation.md)。
 - 现代配置启用 TLS 1.3 和 ECH，保留证书校验。网关公网域名、IP 和传输特征仍然可见。详情见[保护范围](docs/privacy.md)。
 - 从旧版升级后刷新一次订阅。订阅链接、已有设备和计量账本保持不变。只有 URI 的旧节点不包含 ECH 和分流配置。
 
@@ -21,23 +22,23 @@
 3. 建议先做云快照并保留控制台入口。安装器管理本机入站策略、内核网络参数、流量表、服务和证书。其他公网入站服务可能被拦截。避免在已有面板、Docker 网关、负载均衡器或共享 Web 主机上运行。
 4. 选择下面一种方式，在服务器里执行。向导会询问域名、证书账户邮箱及订阅协议。确认后才会申请证书。域名不需要带 `https://` 或路径。
 
-### 从 GitHub 安装 v1.1.0
+### 从 GitHub 安装 v1.2.0
 
 安装器将下载经过 SHA-256 校验的 Go 1.27.5，在临时目录编译本机 TLS 进程。源码只依赖 Go 标准库。安装期间需要访问 Go 官方下载站和 GitHub。
 
 以下命令下载固定版本，校验 SHA-256，随后启动交互向导。只在准备好的独立服务器上使用。运行前应审查脚本来源。同一仓库提供的散列可验证文件一致性，无法独立证明发布者身份。
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/edge-proxy-install.sh' -o "$f"; echo '67ce2f81d008c254b963e8ac6252125053e0d5540ec6c244cd9cb5e055639885  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.2.0/edge-proxy-install.sh' -o "$f"; echo '2edaef40d892f662ff8e3224ea24641fad255138ea6bb6fdaf65486fad66529e  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
-[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/SHA256SUMS)
+[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.2.0/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.2.0/SHA256SUMS)
 
 仓库不提供可直接使用的订阅和演示服务器。安装后在自己的服务器运行 `sudo proxyctl`，按 L 获取订阅。网站为通用示例，未内置生产环境的域名或凭据。
 
 ### 已有网关提供的 curl 命令
 
-若管理的另一台网关已开启安装器分发，在原网关运行 `sudo proxyctl installer verified`，或在面板按 **4 → I**。将输出的整行命令复制到新主机。它先下载入口脚本并校验 SHA-256，随后以管理员权限运行。短命令可以通过 `sudo proxyctl installer` 查看，需要信任 HTTPS 下载入口。
+若管理的另一台网关已开启安装器分发，在原网关运行 `sudo proxyctl installer verified`，或在面板按 **4 → I**。将输出的整行命令复制到新主机。它先下载入口脚本并校验 SHA-256，随后以管理员权限运行。直接执行 `sudo proxyctl installer` 也会附带校验。仅在信任 HTTPS 下载入口时考虑使用 `sudo proxyctl installer url` 返回的短命令。
 
 新安装默认关闭自有网关分发。需要该功能时，执行下面两条命令。
 
@@ -84,7 +85,9 @@ sudo bash install.sh edge.example.org --cert-chain /path/fullchain.pem --cert-ke
 | `--lanes`、`--lane-mbps` | 完整 Mihomo 配置默认 6 条下载连接通道，每条声明 153 Mbps |
 | `--cap-gb`、`--wire-gb` | 每月共享客户端上限 800 GB，公网接口保护值 1,800 GB。均按十进制计量 |
 
-安装完成后用 `sudo proxyctl check` 检查。新版本在原机运行 `sudo bash install.sh` 即可就地更新。更新沿用现有设置和凭据，保留本月账本，期间服务会短暂重连。不要删除计量文件来修改限额。需要改变当月上限时先阅读[安全说明](SECURITY.md)。
+安装完成后用 `sudo proxyctl check` 检查。仅需重建已安装版本的订阅时可用 `sudo proxyctl refresh`。此命令不会下载新版本，检测到活动 TCP 连接或者基础配置变化会中止。新版本在原机运行 `sudo bash install.sh` 即可就地更新。更新沿用现有设置和凭据，保留本月账本，期间服务会短暂重连。不要删除计量文件来修改限额。需要改变当月上限时先阅读[安全说明](SECURITY.md)。
+
+若常有后台 TCP 连接，管理员可选择 `sudo proxyctl refresh --drain`。程序在写入前和重载前分别连续取样 5 秒，每次要求接口每秒收发合计不超过 64 KiB、TCP 队列合计不超过 32 KiB。超过阈值会退出。重载后的新连接进入新进程，旧进程最多保留 10 分钟。长时间会话仍可能需要重连，请避开通话、交互终端和重要传输。该模式需要管理员明确指定。
 
 ## 面板与设备
 
@@ -101,6 +104,7 @@ sudo proxyctl
 | 设备页的 A、L、X | 创建设备、查看所选订阅、撤销设备。主身份为 owner |
 | 3 | 查看网卡收发、队列丢包、ENA 限制计数、宿主机资源和服务内存 |
 | 4 | 查看证书有效期、同步状态、续期程序和安装包分发 |
+| 维护页的 T、P | 核验公共服务的 TLS 证书、在空闲时刷新订阅文件 |
 | 维护页的 U、F、B | 触发到期检查、重新加载证书、重启两种协议 |
 | 维护页的 I、D、G、K | 查看校验安装命令、切换分发、更换安装地址、轮换全部凭据 |
 | L、C、R、Q | 查看订阅、检查服务、刷新、退出。变更类操作有二次确认 |
@@ -124,6 +128,7 @@ sudo proxyctl device revoke phone
 | --- | --- | --- |
 | Clash Verge Rev、Clash Mi、现代 Mihomo、兼容的 Android 客户端 | `sudo proxyctl link clash` | 规则模式，自动选路，分开处理交互和并发下载 |
 | 内存或电量受限的设备 | `sudo proxyctl link lite` | 下载通道降到两条，使用自适应拥塞控制 |
+| 优先保护未分类域名的 DNS 查询 | `sudo proxyctl link private` 或 `sudo proxyctl link private-lite` | 分别对应完整或轻量版。未分类域名通过网关解析，部分国内 CDN 可能返回境外地址 |
 | 支持 sing-box 1.14 配置的手机或桌面应用 | `sudo proxyctl link singbox` | TUN 配置。启用后会改变设备路由，需要系统授权 |
 | Linux 或桌面本地代理 | `sudo proxyctl link mixed` | 仅监听 127.0.0.1 的 7890 端口 |
 | 只能导入节点的客户端 | `sudo proxyctl link uri` | Base64 节点集合。应用需自行提供分流与切换策略 |

@@ -6,6 +6,7 @@ import grp
 import os
 import json
 import secrets
+import socket
 import re
 import subprocess as sp
 import sys
@@ -49,8 +50,37 @@ def service(op="reload-or-restart"):
     time.sleep(1)
     for unit in ("edge-meter", *PROXY_UNITS):
         cmd("systemctl", "is-active", "--quiet", unit)
-    measure = meter.publish(meter.counters(), load(meter.LEDGER))
-    meter.push(measure)
+    certificates.require_live(validate(load(CONFIG)))
+    sync_usage()
+
+
+def sync_usage():
+    # Usage headers are refreshed by the meter every few seconds. Brief
+    # socket unavailability must not initiate a transport restart.
+    for delay in (0, 0.1, 0.2, 0.4, 0.8):
+        if delay:
+            time.sleep(delay)
+        try:
+            meter.push(meter.publish(meter.counters(), load(meter.LEDGER)))
+            return True
+        except OSError:
+            continue
+    print("Live usage headers pending meter sync", file=sys.stderr)
+    return False
+
+
+def certificate_update(cfg):
+    changes = verified_chain(cfg)
+    if all(p.is_file() and p.read_bytes() == data for p, data in changes.items()):
+        try:
+            for unit in PROXY_UNITS:
+                cmd("systemctl", "is-active", "--quiet", unit)
+            certificates.require_live(cfg)
+            print("Certificate already current")
+            return
+        except RuntimeError:
+            pass
+    replace(changes)
 
 
 def verified_chain(cfg):
@@ -102,7 +132,167 @@ def devices():
     return load(DEVICES) if DEVICES.exists() else {}
 
 
-def apply(cfg, new=False, start=True, members=None, hard=False, distribution=None):
+def require_idle_tcp():
+    # "ss" is local to the host. Never print the other end of the connection.
+    if cmd("ss", "-Htn", "state", "established", "( sport = :443 or sport = :16080 )").strip():
+        raise RuntimeError("Active TCP connections. Retry the profile refresh when idle.")
+
+
+def require_quiet_link(cfg):
+    """Explicit drain mode only. Refuse active transfers and unreliable counters."""
+    from telemetry import nic
+
+    previous = nic(cfg["interface"])
+    for _ in range(5):
+        time.sleep(1)
+        sample = nic(cfg["interface"])
+        changes = [sample[key] - previous[key] for key in ("rx_bytes", "tx_bytes")]
+        if min(changes) < 0 or sum(changes) > 64 * 1024:
+            raise RuntimeError("Traffic too high or counters reset. Retry later.")
+        previous = sample
+    lines = cmd("ss", "-Htn", "state", "established", "( sport = :443 or sport = :16080 )")
+    # With an explicit state selector ss usually omits the state column.
+    queued = 0
+    for line in lines.splitlines():
+        pair = line.split()
+        if pair and pair[0] == "ESTAB":
+            pair = pair[1:]
+        if len(pair) < 4 or not all(x.isdecimal() for x in pair[:2]):
+            raise RuntimeError("Cannot read TCP queues")
+        queued += int(pair[0]) + int(pair[1])
+    if queued > 32 * 1024:
+        raise RuntimeError("TCP queues are busy. Retry later.")
+
+
+def web_pid():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        s.connect(meter.SOCK)
+        s.sendall(b"show info\n")
+        s.shutdown(socket.SHUT_WR)
+        response = b"".join(iter(lambda: s.recv(4096), b""))
+    m = re.search(rb"^Pid: ([0-9]+)\r?$", response, re.M)
+    if not m:
+        raise RuntimeError("HAProxy worker not identified")
+    return int(m[1])
+
+
+def wait_web(old_pid):
+    for delay in (0, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6):
+        if delay:
+            time.sleep(delay)
+        try:
+            if web_pid() != old_pid:
+                return
+        except (OSError, RuntimeError):
+            pass
+    raise RuntimeError("HAProxy worker did not change")
+
+
+def web_boundary(config):
+    head, separator, web = config.partition("\nfrontend web\n")
+    if not separator or re.search(r"^[^ #\t\r\n]", web, re.M):
+        raise RuntimeError("Unexpected web configuration structure")
+    listeners = tuple(line.strip() for line in web.splitlines()
+                      if line.strip().startswith(("bind ", "mode ")))
+    if not listeners:
+        raise RuntimeError("No web listener")
+    return head, listeners
+
+
+def refresh_web(cfg, updates, *, drain=False):
+    """Reload the web frontend only, leaving credentials, transports and quotas untouched."""
+    expected = json.loads(updates.pop(SB))
+    actual = load(SB)
+    api = actual["experimental"]["clash_api"]
+    expected["experimental"]["clash_api"]["secret"] = api["secret"]
+    if expected != actual:
+        raise RuntimeError("Transport configuration differs. Cannot use a profiles-only refresh")
+    if web_boundary(HA.read_text(encoding="utf8")) != web_boundary(updates[HA]):
+        raise RuntimeError("Listener or transport change requires a full upgrade")
+    updates.pop(ETC / "usage.map")
+    for path in (privacy.HOST, privacy.KEY, privacy.DISPATCH, CREDS, DEVICES,
+                 TLS / "fullchain.pem", TLS / "privkey.pem", ETC / "tls.pem"):
+        value = updates.pop(path)
+        if path in (CREDS, DEVICES):
+            ok = load(path) == json.loads(value)
+        else:
+            ok = path.read_bytes() == (value.encode() if isinstance(value, str) else value)
+        if not ok:
+            raise RuntimeError("Identity or certificate differs. Refresh aborted")
+    changed = {}
+    old = {}
+    for path, value in updates.items():
+        if path.is_symlink() or (path != HA and path.parent != ETC):
+            raise RuntimeError("Unsafe web configuration path")
+        before = path.read_bytes() if path.exists() else None
+        data = value.encode() if isinstance(value, str) else value
+        if before != data:
+            changed[path] = data
+            old[path] = before
+    if not changed:
+        return False
+
+    def write(items):
+        for path, data in items.items():
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                put(path, data)
+
+    def reload_web(pid):
+        cmd("systemctl", "reload", "haproxy")
+        if pid is not None:
+            wait_web(pid)
+        certificates.require_live(cfg)
+        sync_usage()
+
+    def guard():
+        if drain:
+            require_quiet_link(cfg)
+        else:
+            require_idle_tcp()
+
+    guard()
+    loading = False
+    try:
+        write(changed)
+        check()
+        pid = web_pid()
+        guard()
+        loading = True
+        reload_web(pid)
+    except BaseException:
+        write(old)
+        if loading:
+            try:
+                current_pid = web_pid()
+            except (OSError, RuntimeError):
+                current_pid = None
+            reload_web(current_pid)
+        raise
+    return True
+
+
+def clean_devices(updates, previous):
+    # Remove only known generated files, including the old v1.1 names.
+    for name in previous:
+        stem = "device-" + device_id(name)
+        for suffix in ("profile.yaml", "lite.yaml", "private.yaml", "private-lite.yaml",
+                       "native.json", "mixed.json", "urls.txt"):
+            for sep in (".", "-"):
+                old = ETC / (stem + sep + suffix)
+                if old.exists():
+                    updates.setdefault(old, None)
+
+
+def apply(cfg, new=False, start=True, members=None, hard=False, distribution=None, web_only=False,
+          before_write=None, drain=False):
+    if drain and not web_only:
+        raise ValueError("Drain is limited to profiles-only refresh")
+    if web_only and (new or hard or members is not None or not start or not CREDS.is_file()
+                     or not privacy.KEY.is_file()):
+        raise ValueError("Profiles-only refresh requires an unchanged installation")
     auth = credentials() if new or not CREDS.exists() else load(CREDS)
     if members is None:
         members = devices()
@@ -134,11 +324,14 @@ def apply(cfg, new=False, start=True, members=None, hard=False, distribution=Non
         if path not in updates:
             updates[path] = None
     updates[DEVICES] = dump(members)
-    for name in set(devices()) - members.keys():
-        for suffix in ("profile.yaml", "lite.yaml", "native.json", "mixed.json", "urls.txt"):
-            updates[ETC / ("device-" + device_id(name) + "-" + suffix)] = None
+    clean_devices(updates, devices())
     updates.update(verified_chain(cfg))
     updates.update({SB: sb, HA: front, CREDS: dump(auth)})
+    if web_only:
+        return refresh_web(cfg, updates, drain=drain)
+    if before_write is not None:
+        for p in updates:
+            before_write(p)
     replace(updates, start, new or hard)
 
 
@@ -170,28 +363,28 @@ def usage():
 
 
 def distribution_action(cfg, args):
-    arg = args[0] if args else "url"
+    arg = args[0] if args else "verified"
     state = load(release.DIST) if release.DIST.is_file() else {}
     if arg == "disable":
         if state:
-            apply(cfg, distribution={})
+            apply(cfg, distribution={}, web_only=True)
         print("安装包分发已关闭。")
         return
     if arg in ("enable", "rotate"):
         if not state or arg == "rotate":
             state = {"key": secrets.token_urlsafe(32)}
-            apply(cfg, distribution=state)
+            apply(cfg, distribution=state, web_only=True)
         print("安装包分发已启用。运行 sudo proxyctl installer verified 查看校验命令。")
         return
     if arg not in ("url", "verified"):
-        raise ValueError("installer [enable|verified|rotate|disable]")
+        raise ValueError("installer [enable|verified|url|rotate|disable]")
     if not state:
         raise RuntimeError("未启用分发。使用 sudo proxyctl installer enable 开启。")
     print(release.command(cfg, state["key"], pinned=arg == "verified"))
 
 
 def link(cfg, fmt, entry=None):
-    if fmt not in ("auto", "clash", "singbox", "mixed", "lite", "uri"):
+    if fmt not in ("auto", "clash", "singbox", "mixed", "lite", "private", "private-lite", "uri"):
         raise ValueError("Unknown format")
     print(
         "https://"
@@ -289,6 +482,14 @@ def main():
 
         dashboard.main(validate(load(CONFIG)), sys.argv[2:], snapshot=action == "stats")
         return
+    if action == "tls-check":
+        import sitecheck
+
+        if sys.argv[2:] not in ([], ["--json"]):
+            raise ValueError("tls-check [--json]")
+        if not sitecheck.report(structured=bool(sys.argv[2:])):
+            raise SystemExit(1)
+        return
     if action == "renew":
         # ACME deploy hooks run proxyctl cert, so never hold the admin lock here.
         certificates.renew(validate(load(CONFIG)))
@@ -298,11 +499,11 @@ def main():
         return
     if action == "help":
         print(
-            "sudo proxyctl  status | traffic | perf | check | restart | link [auto|clash|lite|singbox|mixed|uri] | rotate | cert | apply"
+            "sudo proxyctl  status | traffic | perf | check | refresh [--drain] | restart | link [auto|clash|lite|private|private-lite|singbox|mixed|uri] | rotate | cert | apply"
         )
         print("sudo proxyctl device  list | add NAME | link NAME [FORMAT] | revoke NAME")
-        print("sudo proxyctl  panel | stats [--json] | certificate | renew")
-        print("sudo proxyctl  installer [enable|verified|rotate|disable]")
+        print("sudo proxyctl  panel | stats [--json] | certificate | renew | tls-check [--json]")
+        print("sudo proxyctl  installer [enable|verified|url|rotate|disable]")
         return
     with (ETC / "admin.lock").open("a") as fp:
         fcntl.flock(fp, fcntl.LOCK_EX)
@@ -322,7 +523,7 @@ def main():
             if not Path("/run/edge-tls/in.sock").is_socket():
                 raise RuntimeError("TLS listener not available")
             cfg_ech = privacy.context(cfg, privacy.KEY.read_bytes())
-            for name in ("profile.yaml", "lite.yaml"):
+            for name in ("profile.yaml", "lite.yaml", "private.yaml", "private-lite.yaml"):
                 if cfg_ech["_ech_public"] not in (ETC / name).read_text(encoding="utf-8"):
                     raise RuntimeError("Inconsistent client ECH parameters")
             if privacy.DISPATCH.read_text().splitlines() != privacy.dispatch(load(CREDS), devices()).splitlines():
@@ -337,15 +538,24 @@ def main():
             from telemetry import sessions
 
             sessions()
-            current = certificates.status(cfg)
+            current = certificates.status(cfg, live=False)
             if not current["synchronized"] or current["days"] < 0:
                 raise RuntimeError("TLS certificate is stale or expired")
-            print("Server, client formats, services and kernel quotas OK")
+            certificates.require_live(cfg)
+            print("Server, client formats, TCP TLS, services and kernel quotas OK")
         elif action == "restart":
             check()
             service("restart")
         elif action == "cert":
-            replace(verified_chain(cfg))
+            certificate_update(cfg)
+        elif action == "refresh":
+            if sys.argv[2:] not in ([], ["--drain"]):
+                raise ValueError("refresh [--drain]")
+            drain = bool(sys.argv[2:])
+            if drain:
+                print("Low-traffic mode. TCP sessions still open after 10 minutes may reconnect.")
+            changed = apply(cfg, web_only=True, drain=drain)
+            print("Profiles refreshed" if changed else "Profiles unchanged")
         elif action == "apply":
             apply(cfg)
         elif action == "rotate":

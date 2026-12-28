@@ -155,9 +155,20 @@ def register(cfg):
 def deploy(args):
     os.umask(0o077)
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    if ETC.is_symlink():
+        raise ValueError("Unsafe configuration path")
+    os.makedirs(ETC, mode=0o700, exist_ok=True)
+    os.chmod(ETC, 0o700)
+    with (ETC / "admin.lock").open("a") as fp:
+        fcntl.flock(fp, fcntl.LOCK_EX)
+        _deploy_locked(args)
+
+
+def _deploy_locked(args):
+    OLD.clear()
     cfg = settings(args)
     new = not CONFIG.exists()
-    if new and (meter.existing() or (STATE / "commissioned").exists()):
+    if new and (meter.existing() or meter.LEDGER.exists() or (STATE / "commissioned").exists()):
         raise RuntimeError("Orphaned installation. Preserve existing counters.")
     if not new and (not CREDS.is_file() or not meter.LEDGER.is_file()):
         raise RuntimeError("Repair existing state before reinstalling")
@@ -170,8 +181,6 @@ def deploy(args):
         or os.stat(args.import_credentials).st_uid != 0
     ):
         raise ValueError("Import file must be owned by root and mode 0600")
-    os.makedirs(ETC, mode=0o700, exist_ok=True)
-    os.chmod(ETC, 0o700)
     os.makedirs(TLS, mode=0o750, exist_ok=True)
     os.chown(TLS, 0, grp.getgrnam("sing-box").gr_gid)
     os.chmod(TLS, 0o750)
@@ -196,6 +205,8 @@ def deploy(args):
                 "mixed.json",
                 "profile.yaml",
                 "lite.yaml",
+                "private.yaml",
+                "private-lite.yaml",
                 "urls.txt",
                 "devices.json",
             )
@@ -211,59 +222,54 @@ def deploy(args):
     }
     touched = False
     sysctl_old = {}
-    with (ETC / "admin.lock").open("a") as fp:
-        fcntl.flock(fp, fcntl.LOCK_EX)
-        try:
-            register(cfg)
-            if not args.front_binary:
-                raise ValueError("Run the project installer to build the local TLS service")
-            front = Path(args.front_binary)
-            if front.is_symlink() or not front.is_file() or front.stat().st_uid != 0 or front.stat().st_mode & 0o022:
-                raise ValueError("Use a root-owned TLS executable from the installer")
-            write(privacy.BIN, front.read_bytes(), 0o755)
-            if args.trial:
-                write(ETC / "trial", "test\n")
-            if args.import_credentials:
-                write(CREDS, dump(load(Path(args.import_credentials))))
-            apply(cfg, start=False)
-            cmd("systemctl", "daemon-reload")
-            for spec in NET.read_text().splitlines():
-                if spec and not spec.startswith("#"):
-                    k = spec.split("=")[0].strip()
-                    sysctl_old[k] = cmd("sysctl", "-n", k).strip()
-            cmd("sysctl", "-p", NET)
-            touched = True
-            cmd("systemctl", "restart", "edge-meter")
-            service("restart")
-            cmd("systemctl", "enable", "edge-meter", "sing-box", "edge-tls", "haproxy", "vnstat")
-            cmd("systemctl", "start", "vnstat")
-            time.sleep(0.8)
-            for n in ("sing-box", "edge-tls", "haproxy", "edge-meter"):
-                cmd("systemctl", "is-active", "--quiet", n)
-        except BaseException:
-            if touched:
-                sp.run(["systemctl", "stop", "edge-meter"], check=False)
-                if not oldactive["edge-tls"]:
-                    sp.run(["systemctl", "stop", "edge-tls"], check=False)
-                    if OLD.get(UNITS / "edge-tls.service") is None:
-                        sp.run(["systemctl", "disable", "edge-tls"], check=False)
-            restore()
-            sp.run(["systemctl", "daemon-reload"], check=False)
-            if new and touched and meter.existing():
-                meter.nft("delete table inet " + TABLE)
-            if new and touched:
-                # Never discard live usage on upgrade. A failed first start
-                # only created a new, uncommissioned meter.
-                meter.LEDGER.unlink(missing_ok=True)
-                (STATE / "commissioned").unlink(missing_ok=True)
-            for k, v in sysctl_old.items():
-                sp.run(["sysctl", "-q", "-w", k + "=" + v], check=False)
-            if touched:
-                for unit in ("edge-meter", "sing-box", "edge-tls", "haproxy"):
-                    sp.run(
-                        ["systemctl", "restart" if oldactive[unit] else "stop", unit], check=False
-                    )
-            raise
+    try:
+        register(cfg)
+        if not args.front_binary:
+            raise ValueError("Run the project installer to build the local TLS service")
+        front = Path(args.front_binary)
+        if front.is_symlink() or not front.is_file() or front.stat().st_uid != 0 or front.stat().st_mode & 0o022:
+            raise ValueError("Use a root-owned TLS executable from the installer")
+        write(privacy.BIN, front.read_bytes(), 0o755)
+        if args.trial:
+            write(ETC / "trial", "test\n")
+        if args.import_credentials:
+            write(CREDS, dump(load(Path(args.import_credentials))))
+        apply(cfg, start=False, before_write=snapshot)
+        cmd("systemctl", "daemon-reload")
+        for spec in NET.read_text().splitlines():
+            if spec and not spec.startswith("#"):
+                k = spec.split("=")[0].strip()
+                sysctl_old[k] = cmd("sysctl", "-n", k).strip()
+        cmd("sysctl", "-p", NET)
+        if new:
+            meter.bootstrap(cfg, args.trial, write)
+        touched = True
+        cmd("systemctl", "restart", "edge-meter")
+        service("restart")
+        cmd("systemctl", "enable", "edge-meter", "sing-box", "edge-tls", "haproxy", "vnstat")
+        cmd("systemctl", "start", "vnstat")
+        time.sleep(0.8)
+        for n in ("sing-box", "edge-tls", "haproxy", "edge-meter"):
+            cmd("systemctl", "is-active", "--quiet", n)
+    except BaseException:
+        if touched:
+            sp.run(["systemctl", "stop", "edge-meter"], check=False)
+            if not oldactive["edge-tls"]:
+                sp.run(["systemctl", "stop", "edge-tls"], check=False)
+                if OLD.get(UNITS / "edge-tls.service") is None:
+                    sp.run(["systemctl", "disable", "edge-tls"], check=False)
+        restore()
+        sp.run(["systemctl", "daemon-reload"], check=False)
+        if new and touched and meter.existing():
+            meter.nft("delete table inet " + TABLE)
+        for k, v in sysctl_old.items():
+            sp.run(["sysctl", "-q", "-w", k + "=" + v], check=False)
+        if touched:
+            for unit in ("edge-meter", "sing-box", "edge-tls", "haproxy"):
+                sp.run(
+                    ["systemctl", "restart" if oldactive[unit] else "stop", unit], check=False
+                )
+        raise
     print("Installed", cfg["label"], "using", cfg["interface"], "SSH ports", cfg["ssh_ports"])
     print("Use sudo proxyctl status and sudo proxyctl link")
 

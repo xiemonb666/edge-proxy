@@ -150,40 +150,46 @@ def run():
             get("/nearly-right", code=404)
             get(path, host="other.example.org", code=404)
             get(path + "x", code=404, ip="::1")
-            for agent, suffix, file in [
+            variants = [
                 ("clash-verge", "", "profile.yaml"),
                 ("sing-box", "", "native.json"),
                 ("SFA/1.14", "", "native.json"),
                 ("Shadowrocket", "", "urls.txt"),
                 ("curl", "?format=mixed", "mixed.json"),
                 ("curl", "?format=lite", "lite.yaml"),
+                ("Clash Mi", "?format=private", "private.yaml"),
+                ("sing-box", "?format=private-lite", "private-lite.yaml"),
                 ("sing-box", "?format=clash", "profile.yaml"),
                 ("curl", "?format=singbox", "native.json"),
                 ("curl", "?format=uri", "urls.txt"),
-            ]:
+            ]
+            for agent, suffix, file in variants:
                 b = get(path + suffix, agent, ip="::1" if suffix else "127.0.0.1")
                 assert b == (d / file).read_bytes(), file
             print(
-                "PASS disposable TLS, 9 formats / agents, both IP families, private headers, invalid host + token"
+                f"PASS disposable TLS, {len(variants)} formats / agents, both IP families, private headers, invalid host + token"
             )
             for idx, entry in members.items():
                 suffix = "/" + entry["TOKEN"]
-                for agent, fmt, key in [
+                member_variants = [
                     ("clash", "", "profile.yaml"),
                     ("SFI/1.14", "", "native.json"),
                     ("curl", "?format=uri", "urls.txt"),
                     ("curl", "?format=mixed", "mixed.json"),
                     ("clash", "?format=lite", "lite.yaml"),
-                ]:
+                    ("SFI/1.14", "?format=private", "private.yaml"),
+                    ("clash", "?format=private-lite", "private-lite.yaml"),
+                ]
+                for agent, fmt, key in member_variants:
                     content = get(suffix + fmt, agent)
                     assert (
-                        content == assets["device-" + idx + "-" + key]
-                        if isinstance(assets["device-" + idx + "-" + key], bytes)
-                        else content == assets["device-" + idx + "-" + key].encode()
+                        content == assets["device-" + idx + "." + key]
+                        if isinstance(assets["device-" + idx + "." + key], bytes)
+                        else content == assets["device-" + idx + "." + key].encode()
                     )
                     assert auth["HY"].encode() not in content and auth["AT"].encode() not in content
             if members:
-                print("PASS twelve isolated member profiles and five representations per user")
+                print(f"PASS {len(members)} isolated member profiles and {len(member_variants)} representations per user")
                 transport.prove(CFG, d, members)
         finally:
             for p in (backend, proc, tls):

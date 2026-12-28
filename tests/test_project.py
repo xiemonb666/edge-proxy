@@ -74,9 +74,9 @@ class ProfileTest(unittest.TestCase):
         self.assertIn(hashlib.sha256(guest["AT"].encode()).hexdigest(), front)
         self.assertIn(primary["TOKEN"], front)
         self.assertNotIn(primary["TOKEN"], out["index.html"])
-        self.assertNotIn(primary["HY"], out["device-phone-profile.yaml"])
+        self.assertNotIn(primary["HY"], out["device-phone.profile.yaml"])
         self.assertNotIn(guest["HY"], out["profile.yaml"])
-        self.assertIn(guest["HY"], out["device-phone-native.json"])
+        self.assertIn(guest["HY"], out["device-phone.native.json"])
         self.assertEqual(len(base64.b64decode(out["urls.txt"]).splitlines()), 4)
         self.assertEqual(len(json.loads(sb)["inbounds"][0]["users"]), 2)
         with self.assertRaises(ValueError):

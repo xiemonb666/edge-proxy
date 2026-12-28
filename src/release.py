@@ -44,6 +44,7 @@ FILES = (
     "src/dashboard.py",
     "src/telemetry.py",
     "src/certificates.py",
+    "src/sitecheck.py",
 )
 
 

@@ -10,9 +10,11 @@ import http.client
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess as sp
 import sys
 import tempfile
@@ -26,6 +28,12 @@ from decisions import Cache, approved, measure, network_key
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from mihomo_rules import rulesets
+from profiles import AUTH_RESOURCES, BULK, INTERACTIVE
+
+CHECK_INTERVAL = 10
+PROBE_GAP = 5
+ACTIVE_WINDOW = 300
+REFRESH_AHEAD = 45
 
 
 def port():
@@ -61,15 +69,23 @@ def plan(src, urls, listen, interface):
         if src["rule-providers"] != trusted:
             raise ValueError("Unexpected rule providers. Refresh the generated profile.")
         cfg["rule-providers"] = trusted
-    if cfg["mode"] != "rule" or any(
-        x["type"] not in ("anytls", "hysteria2") or x.get("skip-cert-verify")
-        for x in cfg["proxies"]
+    if (
+        cfg["mode"] != "rule"
+        or not cfg["proxies"]
+        or any(
+            x["type"] not in ("anytls", "hysteria2") or x.get("skip-cert-verify")
+            for x in cfg["proxies"]
+        )
     ):
         raise ValueError("Only the generated, verified TLS profiles are supported.")
     gw = cfg["proxy-groups"][0]["name"]
     if (
         cfg["proxy-groups"][0]["type"] != "select"
         or "Auto" not in cfg["proxy-groups"][0]["proxies"]
+        or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,26}", gw)
+        or gw.upper() in ("DIRECT", "REJECT", "PASS", "GLOBAL")
+        or any("DIRECT" in group["proxies"] for group in cfg["proxy-groups"])
+        or cfg["rules"][-1:] != [f"MATCH,{gw}"]
     ):
         raise ValueError("Missing gateway selector")
     if interface:
@@ -90,16 +106,33 @@ def plan(src, urls, listen, interface):
         for p, route in [(direct, "DIRECT"), (via, gw)]
     ]
     groups = {}
+    protected = set(INTERACTIVE + AUTH_RESOURCES + BULK)
+    protected.update(host.lower() for host in cfg.get("hosts", {}))
+    for rule in cfg["rules"]:
+        kind, target, *_ = rule.split(",")
+        if kind in ("DOMAIN", "DOMAIN-SUFFIX"):
+            protected.add(target.lower())
     for url in urls:
         h, _ = approved(url)
-        if h in cfg.get("hosts", {}):
-            raise ValueError("The gateway cannot be calibrated")
+        if any(h == domain or h.endswith("." + domain) for domain in protected):
+            raise ValueError("Cannot calibrate a gateway, protected service or explicit route")
         tag = "opt-" + hashlib.sha256(h.encode()).hexdigest()[:12]
         if h in groups:
             raise ValueError("Use one public check object per hostname")
         groups[h] = tag
         cfg["proxy-groups"].append({"name": tag, "type": "select", "proxies": [gw, "DIRECT"]})
-        cfg["rules"].insert(0, f"DOMAIN,{h},{tag}")
+    if not 1 <= len(groups) <= 16:
+        raise ValueError("Choose 1 to 16 HTTPS sites")
+    # Only substitute a selector at a branch that would already choose the gateway.
+    # Preserve all earlier LAN, country, explicit service and download rules.
+    rules = []
+    for rule in cfg["rules"]:
+        if rule in (f"RULE-SET,SitesWorld,{gw}", f"MATCH,{gw}"):
+            world = ",(RULE-SET,SitesWorld)" if rule.startswith("RULE-SET,") else ""
+            for h, tag in groups.items():
+                rules.append(f"AND,((DOMAIN,{h}),(NETWORK,TCP),(DST-PORT,443){world}),{tag}")
+        rules.append(rule)
+    cfg["rules"] = rules
     return cfg, groups, gw, (direct, via, controller)
 
 
@@ -118,8 +151,74 @@ def select(controller, secret, tag, choice):
         c.close()
 
 
+def _observe(stream, groups, failures, activity):
+    # Parse and discard each row. Only bounded queues of approved hostnames
+    # survive this function. The two probe listeners bypass the opt-* groups.
+    targets = [(b"--> " + h.encode() + b":443 ", tag.encode(), h) for h, tag in groups.items()]
+    for row in stream:
+        if b"[TCP]" not in row or b":443 " not in row:
+            continue
+        failed = b"level=warning" in row and (b"error" in row or b"failed" in row)
+        used = activity is not None and b"level=info" in row and b" using " in row
+        if not (failed or used):
+            continue
+        for destination, tag, h in targets:
+            if destination not in row:
+                continue
+            with contextlib.suppress(queue.Full):
+                if failed and (tag in row or b"dial DIRECT " in row):
+                    failures.put_nowait(h)
+                elif used and b" using " + tag + b"[" in row:
+                    activity.put_nowait(h)
+            break
+
+
 @contextlib.contextmanager
-def engine(program, geo, cfg, failures, groups, cache_dir=None):
+def lifetime(proc):
+    """On Windows, closing the console must not orphan a core holding credentials."""
+    if os.name != "nt":
+        yield
+        return
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    class Basic(ct.Structure):
+        _fields_ = [
+            ("per_process_time", ct.c_longlong), ("per_job_time", ct.c_longlong),
+            ("flags", wt.DWORD), ("min_memory", ct.c_size_t), ("max_memory", ct.c_size_t),
+            ("active", wt.DWORD), ("affinity", ct.c_size_t),
+            ("priority", wt.DWORD), ("schedule", wt.DWORD),
+        ]
+
+    class Extended(ct.Structure):
+        _fields_ = [("limits", Basic), ("io", ct.c_ulonglong * 6), ("memory", ct.c_size_t * 4)]
+
+    dll = ct.WinDLL("kernel32", use_last_error=True)
+    new = dll.CreateJobObjectW
+    new.argtypes, new.restype = [wt.LPVOID, wt.LPCWSTR], wt.HANDLE
+    configure = dll.SetInformationJobObject
+    configure.argtypes = [wt.HANDLE, ct.c_int, wt.LPVOID, wt.DWORD]
+    assign = dll.AssignProcessToJobObject
+    assign.argtypes = [wt.HANDLE, wt.HANDLE]
+    close = dll.CloseHandle
+    close.argtypes = [wt.HANDLE]
+    handle = new(None, None)
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        limits = Extended()
+        limits.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not configure(handle, 9, ct.byref(limits), ct.sizeof(limits)):
+            raise ct.WinError(ct.get_last_error())
+        if not assign(handle, int(proc._handle)):
+            raise ct.WinError(ct.get_last_error())
+        yield
+    finally:
+        close(handle)
+
+
+@contextlib.contextmanager
+def engine(program, geo, cfg, failures, groups, cache_dir=None, activity=None):
     with tempfile.TemporaryDirectory(prefix="edge-") as work:
         sync = []
         if "rule-providers" in cfg:
@@ -132,7 +231,11 @@ def engine(program, geo, cfg, failures, groups, cache_dir=None):
                     active = Path(work) / rule["path"]
                     cached = base / active.name
                     active.parent.mkdir(exist_ok=True)
-                    if cached.is_file() and not cached.is_symlink() and 0 < cached.stat().st_size <= 16 * 1024**2:
+                    if (
+                        cached.is_file()
+                        and not cached.is_symlink()
+                        and 0 < cached.stat().st_size <= 16 * 1024**2
+                    ):
                         shutil.copy2(cached, active)
                     sync.append((active, cached))
         else:
@@ -149,40 +252,39 @@ def engine(program, geo, cfg, failures, groups, cache_dir=None):
             **opts,
         )
 
-        def monitor():
-            for row in proc.stdout:
-                # Never store connection logs. Only observe direct dial errors for opted-in hosts.
-                if b"level=warning" in row and (b"error" in row or b"failed" in row):
-                    for h in groups:
-                        if b"--> " + h.encode() + b":" in row and (
-                            b"DIRECT" in row or groups[h].encode() in row
-                        ):
-                            with contextlib.suppress(queue.Full):
-                                failures.put_nowait(h)
-
-        t = threading.Thread(target=monitor, daemon=True)
+        t = threading.Thread(
+            target=_observe, args=(proc.stdout, groups, failures, activity), daemon=True
+        )
         t.start()
         try:
-            proc.stdin.write(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False).encode())
-            proc.stdin.close()
-            for _ in range(150):
-                if proc.poll() is not None:
-                    raise RuntimeError("Mihomo exited. Check profile, GeoSite, MMDB and ports.")
-                try:
-                    with socket.create_connection(("127.0.0.1", cfg["mixed-port"]), 0.1):
-                        break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                raise TimeoutError("Startup failed")
-            yield proc
+            with lifetime(proc):
+                runtime = {**cfg, "log-level": "info"} if activity is not None else cfg
+                proc.stdin.write(yaml.safe_dump(runtime, allow_unicode=True, sort_keys=False).encode())
+                proc.stdin.close()
+                for _ in range(150):
+                    if proc.poll() is not None:
+                        raise RuntimeError("Mihomo exited. Check profile, GeoSite, MMDB and ports.")
+                    try:
+                        with socket.create_connection(("127.0.0.1", cfg["mixed-port"]), 0.1):
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    raise TimeoutError("Startup failed")
+                yield proc
         finally:
             if proc.poll() is None:
                 proc.terminate()
+            if not proc.stdin.closed:
+                proc.stdin.close()
             proc.wait(timeout=8)
             t.join(timeout=2)
             for src, target in sync:
-                if src.is_symlink() or not src.is_file() or not 0 < src.stat().st_size <= 16 * 1024**2:
+                if (
+                    src.is_symlink()
+                    or not src.is_file()
+                    or not 0 < src.stat().st_size <= 16 * 1024**2
+                ):
                     continue
                 with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tf:
                     tmp = Path(tf.name)
@@ -194,68 +296,175 @@ def engine(program, geo, cfg, failures, groups, cache_dir=None):
             proc.stdout.close()
 
 
-def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once):
+def _events(events):
+    # A busy log stream must never postpone failure processing or cache expiry.
+    if events is not None:
+        for _ in range(64):
+            try:
+                yield events.get_nowait()
+            except queue.Empty:
+                return
+
+
+class SelectorError(RuntimeError):
+    """A controller request failed, possibly after applying the change."""
+
+
+def _hold_gateway(proc, active, choose):
+    """Stop calibration for this run. Keep forwarding even if rollback fails."""
+    with contextlib.suppress(OSError):
+        print(
+            "Calibration stopped. Selectors may remain DIRECT until gateway recovery succeeds.",
+            file=sys.stderr, flush=True,
+        )
+    retry_at, delay = time.monotonic(), 1
+    while True:
+        if retry_at is not None and time.monotonic() >= retry_at:
+            # One unreachable selector must not prevent restoring its peers.
+            for h in active:
+                with contextlib.suppress(SelectorError):
+                    choose(h, False)
+            if all(state is False for state in active.values()):
+                retry_at = None
+                with contextlib.suppress(OSError):
+                    print(
+                        "Gateway restored. Restart to resume calibration.",
+                        file=sys.stderr, flush=True,
+                    )
+            else:
+                retry_at = time.monotonic() + delay
+                delay = min(30, delay * 2)
+        time.sleep(1)
+        if proc.poll() is not None:
+            return
+
+
+def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, activity=None):
     direct, via, controller = ports
+    urls = tuple(urls)
+    by_host = {approved(url)[0]: url for url in urls}
+    if len(by_host) != len(urls) or by_host.keys() != groups.keys():
+        raise ValueError("Expected exactly one check object per selector")
     active = {h: False for h in groups}
+    # Never share positive decisions between different gateway endpoints or NICs.
+    endpoints = [(n["server"], n["port"], n.get("sni")) for n in cfg.get("proxies", [])]
+    scope = json.dumps([label, cfg.get("interface-name"), endpoints])
 
     def choose(h, use_direct):
         if active[h] != use_direct:
-            select(controller, cfg["secret"], groups[h], "DIRECT" if use_direct else gw)
+            # A lost response doesn't mean the PUT was rejected. Never skip
+            # rollback on the strength of the previous acknowledged state.
+            active[h] = None
+            try:
+                select(controller, cfg["secret"], groups[h], "DIRECT" if use_direct else gw)
+            except (OSError, http.client.HTTPException, RuntimeError) as exc:
+                raise SelectorError("Local selector update failed") from exc
             active[h] = use_direct
 
-    net = network_key(label)
-    todo = {}
-    next_check = time.monotonic() + 10
-    by_host = {approved(u)[0]: u for u in urls}
-    # At no point is a user connection waiting on a probe. Native selectors
-    # already route new connections through the gateway at cold start.
-    with cf.ThreadPoolExecutor(2) as pool:
-        while proc.poll() is None:
-            if time.monotonic() >= next_check:
-                net2 = network_key(label)
-                if net != net2:
-                    net = net2
-                    for h in groups:
-                        choose(h, False)
-                next_check = time.monotonic() + 10
-            now = int(time.time())
-            while not failures.empty():
-                h = failures.get()
-                if active.get(h):
-                    choose(h, False)
-                    cache.put(cache.key(net, by_host[h]), False, "failure", now)
-                    todo.pop(h, None)
-            for h, url in by_host.items():
-                k = cache.key(net, url)
-                if h in todo:
-                    f, old_key = todo[h]
-                    if not f.done():
-                        if active[h] and not cache.get(k, now):
+    def keys(network):
+        if network is None:
+            return {}
+        return {h: cache.key(network, url) for h, url in by_host.items()}
+
+    net = network_key(scope)
+    if net is None:
+        print("No usable network identity. Keeping the original rules.", flush=True)
+    current = keys(net)
+    recent = {}
+    printed = set()
+    next_check = time.monotonic() + CHECK_INTERVAL
+    next_probe = 0
+    pending = None
+
+    def drain_failures(now):
+        for h in set(_events(failures)):
+            if h not in current:
+                continue
+            probing = pending is not None and pending[0] == h and not pending[1].is_set()
+            if active[h] or probing:
+                if probing:
+                    pending[1].set()
+                choose(h, False)
+                cache.put(current[h], False, "failure", now)
+                recent.pop(h, None)
+
+    # A single background job owns at most one parallel direct/gateway pair.
+    # Never queue additional hosts behind it, even when all 16 entries are cold.
+    with cf.ThreadPoolExecutor(1) as pool:
+        try:
+            while proc.poll() is None:
+                ready = pending is not None and pending[2].done()
+                if ready or time.monotonic() >= next_check:
+                    # Recheck before publishing a result, even inside the 10 s poll interval.
+                    new = network_key(scope)
+                    if net != new:
+                        if pending:
+                            pending[1].set()
+                        for h in groups:
                             choose(h, False)
-                        continue
-                    del todo[h]
-                    if k != old_key:
-                        continue
-                    yes, why = f.result()
-                    ttl = cache.put(k, yes, why, now)
-                    choose(h, yes)
-                    print(h, "DIRECT" if yes else gw, why, "ttl", ttl, flush=True)
-                    continue
-                hit = cache.get(k, now)
-                if hit:
-                    choose(h, bool(hit[0]))
-                    if once:
+                        old, net, current = current, new, keys(new)
+                        cache.invalidate_direct([*old.values(), *current.values()])
+                        recent.clear()
+                        printed.clear()
+                        list(_events(activity))
+                        list(_events(failures))
+                    next_check = time.monotonic() + CHECK_INTERVAL
+                now = int(time.time())
+                tick = time.monotonic()
+                drain_failures(now)
+                for h in _events(activity):
+                    if h in current:
+                        recent[h] = [*recent.get(h, [])[-1:], tick]
+                if ready:
+                    h, cancel, future = pending
+                    if not cancel.is_set():
+                        try:
+                            yes, why = future.result()
+                        except Exception:
+                            # A failed probe must not stop the local forwarding process.
+                            yes, why = False, "failure"
+                        drain_failures(now)
+                        if not cancel.is_set():
+                            yes = yes is True and why == "fast"
+                            ttl = cache.put(current[h], yes, why, now)
+                            choose(h, yes)
+                            print(h, "DIRECT" if yes else gw, why, "ttl", ttl, flush=True)
+                            printed.add(h)
+                    pending = None
+
+                missing = False
+                for h, key in current.items():
+                    hit = cache.get(key, now)
+                    # Expiry applies even during a slow recheck. A dial failure can
+                    # still veto that job after the selector has already reverted.
+                    choose(h, bool(hit and hit[0]))
+                    if hit and once and h not in printed:
                         print(h, "DIRECT" if hit[0] else gw, "cached", flush=True)
-                    elif hit[0] and hit[1] - now <= 45:
-                        # Recheck in the background before a positive decision expires.
-                        # Keep a still valid selection until a result or a failure.
-                        todo[h] = (pool.submit(measure, url, direct, via), k)
-                else:
-                    choose(h, False)
-                    todo[h] = (pool.submit(measure, url, direct, via), k)
-            if once and not todo:
-                return
-            time.sleep(0.2 if todo else 1)
+                        printed.add(h)
+                    if hit and (once or not hit[0] or hit[1] - now > REFRESH_AHEAD):
+                        continue
+                    if activity is not None and not once:
+                        seen = recent.get(h, [])
+                        if len(seen) < 2 or tick - seen[0] > ACTIVE_WINDOW:
+                            continue
+                    missing = True
+                    if pending is None and tick >= next_probe:
+                        cancel = threading.Event()
+                        job = pool.submit(measure, by_host[h], direct, via, cancel)
+                        pending = (h, cancel, job)
+                        next_probe = time.monotonic() + PROBE_GAP
+                if once and not pending and not missing:
+                    return
+                time.sleep(0.2 if pending else 1)
+        except (SelectorError, sqlite3.DatabaseError):
+            if once:
+                raise
+            if pending:
+                pending[1].set()
+            _hold_gateway(proc, active, choose)
+        finally:
+            if pending:
+                pending[1].set()
     raise RuntimeError("Core exited")
 
 
@@ -270,13 +479,19 @@ def main():
         "--site",
         action="append",
         required=True,
-        help="Approved HTTPS URL, not an authenticated page",
+        help="Public static HTTPS object (up to 8 KiB) on a dedicated host you allow direct",
     )
     p.add_argument("--network", default="auto")
     p.add_argument("--listen", type=int, default=17890)
     p.add_argument("--interface")
     p.add_argument("--cache", type=Path, default=Path.cwd() / ".edge-cache" / "routes.sqlite3")
-    p.add_argument("--once", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="Check all listed hosts once and exit")
+    mode.add_argument(
+        "--active-only",
+        action="store_true",
+        help="Probe only after two matching TCP connections in the last five minutes",
+    )
     a = p.parse_args()
     if len(a.site) > 16 or not 1024 <= a.listen <= 65535:
         p.error("Choose 1 to 16 HTTPS sites and an unprivileged port")
@@ -286,11 +501,14 @@ def main():
         yaml.safe_load(a.profile.read_text(encoding="utf8")), a.site, a.listen, a.interface
     )
     failures = queue.Queue(maxsize=64)
+    activity = queue.Queue(maxsize=64) if a.active_only else None
     cache = Cache(a.cache)
     try:
-        with engine(a.core, a.geo, cfg, failures, groups, a.cache.parent) as proc:
+        with engine(a.core, a.geo, cfg, failures, groups, a.cache.parent, activity) as proc:
             print("Local mixed proxy 127.0.0.1", a.listen, "system routes unchanged", flush=True)
-            supervise(proc, cfg, groups, gw, ports, a.site, failures, cache, a.network, a.once)
+            supervise(
+                proc, cfg, groups, gw, ports, a.site, failures, cache, a.network, a.once, activity
+            )
     finally:
         cache.close()
 
