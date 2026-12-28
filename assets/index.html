@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>UTC and local time</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f5f6f9,#131821);--ink:light-dark(#14233b,#edf4ff);--quiet:light-dark(#485c74,#b9cbe0);--line:light-dark(#ccd5df,#3b495f);--accent:light-dark(#1552ab,#92bbff)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;display:grid;place-items:center;min-height:100svh}
+main{width:min(86vw,700px);padding:3rem 0}h1,h2,p{margin:0}h1,h2{font-size:1rem;font-weight:600}h1{color:var(--accent);letter-spacing:.05em}
+time{font-variant-numeric:tabular-nums;display:block;font-size:clamp(2.6rem,15.4vw,7.6rem);font-weight:550;line-height:1.15;letter-spacing:-.04em;margin:.18em 0}
+p{color:var(--quiet)}section{padding-top:1.6rem;margin-top:2rem;border-top:1px solid var(--line)}section time{font-size:clamp(1.75rem,8vw,3.25rem)}footer{margin-top:2.4rem;font-size:.85rem;color:var(--quiet)}
+</style>
+</head>
+<body>
+<main>
+<h1>Coordinated Universal Time</h1>
+<time id="utc">--:--:--</time>
+<p id="date"></p>
+<section>
+<h2>Local time</h2>
+<time id="here">--:--:--</time>
+<p id="zone"></p>
+</section>
+<noscript>Enable JavaScript to show your device clock.</noscript>
+<footer>Uses your device clock. No time or location data is sent.</footer>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const clock = {hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'};
+const utc = new Intl.DateTimeFormat('en-GB',{...clock,timeZone:'UTC'});
+const local = new Intl.DateTimeFormat('en-GB',clock);
+const stamp = new Intl.DateTimeFormat('en-GB',{dateStyle:'full',timeZone:'UTC'});
+function refresh(){
+  const now = new Date();
+  byId('utc').textContent = utc.format(now);
+  byId('date').textContent = stamp.format(now);
+  byId('here').textContent = local.format(now);
+  byId('zone').textContent = local.resolvedOptions().timeZone || 'Device time';
+}
+refresh();
+setInterval(refresh,1000);
+</script>
+</body>
+</html>

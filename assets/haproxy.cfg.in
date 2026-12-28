@@ -1,0 +1,72 @@
+
+global
+    user haproxy
+    group haproxy
+    maxconn 2048
+    stats socket /run/haproxy/edge-meter.sock mode 600 level admin
+    tune.bufsize 24576
+    hard-stop-after 10m
+    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+    ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384
+    tune.ssl.cachesize 4096
+defaults
+    mode tcp
+    timeout connect 3s
+    timeout client 15m
+    timeout server 15m
+    timeout client-fin 10s
+    timeout server-fin 10s
+    timeout http-request 8s
+    timeout http-keep-alive 20s
+    timeout queue 4s
+    retries 1
+
+frontend secure
+    bind 0.0.0.0:443 ssl crt /etc/edge-proxy/tls.pem strict-sni alpn h2,http/1.1
+    bind [::]:443 v6only ssl crt /etc/edge-proxy/tls.pem strict-sni alpn h2,http/1.1
+    stick-table type ipv6 size 20k expire 1m store conn_cur,conn_rate(10s)
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { sc0_conn_cur gt 150 } or { sc0_conn_rate gt 240 }
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.len ge 32 } or { req.proto_http }
+    use_backend session if { req.payload(0,32) -m bin @KEY@ }
+    use_backend site2 if { ssl_fc_alpn -m str h2 }
+    default_backend site1
+backend session
+    server a 127.0.0.1:16080 maxconn 1024
+backend site1
+    server h1 127.0.0.1:16081
+backend site2
+    server h2 127.0.0.1:16082
+
+frontend web
+    mode http
+    bind 127.0.0.1:16081
+    bind 127.0.0.1:16082 proto h2
+    timeout client 30s
+    http-after-response set-header X-Content-Type-Options nosniff
+    http-after-response set-header X-Frame-Options DENY
+    http-after-response set-header Referrer-Policy no-referrer
+    http-after-response set-header Strict-Transport-Security "max-age=15552000"
+    http-after-response set-header Alt-Svc 'h3=":443"; ma=3600'
+    http-after-response set-header Content-Security-Policy "default-src 'none'; style-src 'sha256-@STYLEHASH@'; script-src 'sha256-@SCRIPTHASH@'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    http-after-response set-header Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    acl right_host hdr(host) -i @DOMAIN@ @DOMAIN@:443
+    acl read_only method GET HEAD
+    acl personal path -m str /@TOKEN@
+    http-request return status 404 content-type text/plain string "Not found" unless right_host read_only
+    http-request return status 200 content-type text/html;charset=utf-8 file /etc/edge-proxy/index.html hdr Cache-Control "public, max-age=300" if { path -i / /index.html }
+    http-request return status 204 if { path /favicon.ico }
+    http-request return status 404 content-type text/plain string "Not found" unless personal
+    acl has_fmt urlp(format) -m found
+    acl wants_native urlp(format) -m str singbox
+    acl wants_mixed urlp(format) -m str mixed
+    acl wants_links urlp(format) -m str uri
+    acl wants_lite urlp(format) -m str lite
+    acl app_native req.hdr(user-agent) -m sub -i sing-box singbox SFA/ SFI/ SFM/
+    acl app_links req.hdr(user-agent) -m sub -i shadowrocket v2rayn v2rayng
+    http-request return status 200 content-type application/json;charset=utf-8 file /etc/edge-proxy/native.json hdr Content-Disposition 'attachment; filename="@LABEL@.json"' hdr Cache-Control "private, no-store" hdr Vary "User-Agent" hdr profile-update-interval 6 hdr X-Robots-Tag "noindex, nofollow" hdr Subscription-Userinfo "upload=%[str(up),map_str(/etc/edge-proxy/usage.map)]; download=%[str(down),map_str(/etc/edge-proxy/usage.map)]; total=%[str(total),map_str(/etc/edge-proxy/usage.map)]; expire=0" if wants_native or !has_fmt app_native
+    http-request return status 200 content-type application/json;charset=utf-8 file /etc/edge-proxy/mixed.json hdr Content-Disposition 'attachment; filename="@LABEL@-local.json"' hdr Cache-Control "private, no-store" hdr Vary "User-Agent" hdr profile-update-interval 6 hdr X-Robots-Tag "noindex, nofollow" hdr Subscription-Userinfo "upload=%[str(up),map_str(/etc/edge-proxy/usage.map)]; download=%[str(down),map_str(/etc/edge-proxy/usage.map)]; total=%[str(total),map_str(/etc/edge-proxy/usage.map)]; expire=0" if wants_mixed
+    http-request return status 200 content-type text/plain;charset=utf-8 file /etc/edge-proxy/urls.txt hdr Content-Disposition 'attachment; filename="@LABEL@.txt"' hdr Cache-Control "private, no-store" hdr Vary "User-Agent" hdr profile-update-interval 6 hdr X-Robots-Tag "noindex, nofollow" hdr Subscription-Userinfo "upload=%[str(up),map_str(/etc/edge-proxy/usage.map)]; download=%[str(down),map_str(/etc/edge-proxy/usage.map)]; total=%[str(total),map_str(/etc/edge-proxy/usage.map)]; expire=0" if wants_links or !has_fmt app_links
+    http-request return status 200 content-type text/yaml;charset=utf-8 file /etc/edge-proxy/lite.yaml hdr Content-Disposition 'attachment; filename="@LABEL@-lite.yaml"' hdr Cache-Control "private, no-store" hdr Vary "User-Agent" hdr profile-update-interval 6 hdr X-Robots-Tag "noindex, nofollow" hdr Subscription-Userinfo "upload=%[str(up),map_str(/etc/edge-proxy/usage.map)]; download=%[str(down),map_str(/etc/edge-proxy/usage.map)]; total=%[str(total),map_str(/etc/edge-proxy/usage.map)]; expire=0" if wants_lite
+    http-request return status 200 content-type text/yaml;charset=utf-8 file /etc/edge-proxy/profile.yaml hdr Content-Disposition 'attachment; filename="@LABEL@.yaml"' hdr Cache-Control "private, no-store" hdr Vary "User-Agent" hdr profile-update-interval 6 hdr X-Robots-Tag "noindex, nofollow" hdr Subscription-Userinfo "upload=%[str(up),map_str(/etc/edge-proxy/usage.map)]; download=%[str(down),map_str(/etc/edge-proxy/usage.map)]; total=%[str(total),map_str(/etc/edge-proxy/usage.map)]; expire=0"

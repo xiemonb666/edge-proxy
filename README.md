@@ -1,0 +1,138 @@
+# Edge Proxy
+
+[English](README.en.md) · [GitHub Releases](https://github.com/xiemonb666/edge-proxy/releases) · [隐私边界](docs/privacy.md) · [参与开发](CONTRIBUTING.md)
+
+一个面向个人和小团队的双栈网关。Hysteria 2 走 UDP 443，AnyTLS 走 TCP 443。访客可以打开一个显示 UTC 与本地时间的示例页。管理员通过 SSH 运行 `sudo proxyctl`，查看实时流量、在线身份、证书和系统状态。
+
+**适合独立的 Ubuntu Server 24.04 主机**，支持 amd64 和 arm64。已在 amd64 上验证，arm64 安装路径尚未实机验证。服务端转发由 sing-box 和 HAProxy 完成，内核执行流量限制和队列调度。Python 用于安装、管理、计数维护和可选客户端工具。
+
+[快速安装](#快速安装) · [面板与设备](#面板与设备) · [客户端选择](#客户端选择) · [网络与缓存](docs/architecture.md) · [测试结果](docs/validation.md) · [安全与恢复](SECURITY.md)
+
+## 快速安装
+
+1. 准备一台独立服务器和可直接指向它的域名。A 记录填公网 IPv4。如果配置 AAAA，确保地址在这台机器上且公网 IPv6 可用。支持只有 A 记录的服务器。
+2. 在云防火墙保留 SSH，放行 TCP 443 和 UDP 443。使用自动证书时还需 TCP 80。对使用的 IPv4 和 IPv6 分别检查。端口 80 供 [Let's Encrypt HTTP-01 验证](https://letsencrypt.org/docs/challenge-types/) 使用。
+3. 建议先做云快照并保留控制台入口。安装器管理本机入站策略、内核网络参数、流量表、服务和证书。其他公网入站服务可能被拦截。避免在已有面板、Docker 网关、负载均衡器或共享 Web 主机上运行。
+4. 选择下面一种方式，在服务器里执行。向导会询问域名、证书账户邮箱及订阅协议。确认后才会申请证书。域名不需要带 `https://` 或路径。
+
+### 从 GitHub 安装 v1.0.0
+
+以下命令下载固定版本，校验 SHA-256，随后启动交互向导。只在准备好的独立服务器上使用。运行前应审查脚本来源。同一仓库提供的散列可验证文件一致性，无法独立证明发布者身份。
+
+```bash
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.0.0/edge-proxy-install.sh' -o "$f"; echo 'f11fe326ff358978d2cc01d6aa6baac6ebb1403d7296cd52a644ce8f89950f94  '"$f" | sha256sum -c -; sudo bash "$f")
+```
+
+[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.0.0/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.0.0/SHA256SUMS)
+
+仓库不提供可直接使用的订阅和演示服务器。安装后在自己的服务器运行 `sudo proxyctl`，按 L 获取订阅。网站为通用示例，未内置生产环境的域名或凭据。
+
+### 已有网关提供的 curl 命令
+
+若管理的另一台网关已开启安装器分发，在原网关运行 `sudo proxyctl installer verified`，或在面板按 **4 → I**。将输出的整行命令复制到新主机。它先下载入口脚本并校验 SHA-256，随后以管理员权限运行。短命令可以通过 `sudo proxyctl installer` 查看，需要信任 HTTPS 下载入口。
+
+新安装默认关闭自有网关分发。需要该功能时，执行下面两条命令。
+
+```bash
+sudo proxyctl installer enable
+sudo proxyctl installer verified
+```
+
+安装地址与个人订阅彼此独立。分发包由固定的源码清单构建，包含安装器、服务端、面板和模板。接收方的密钥在自己的主机生成。执行 `sudo proxyctl installer rotate` 更换安装地址，或执行 `sudo proxyctl installer disable` 关闭分发。升级和轮换后重新获取命令。分发会占用原机的少量公网流量。
+
+### 单文件安装
+
+将发布包中的 `edge-proxy-install.sh` 传到服务器，核对发布者提供的 SHA-256 后运行。
+
+```bash
+sudo bash edge-proxy-install.sh
+```
+
+单文件内含服务端源码。系统包、固定版本的协议内核和证书申请仍需要外网。脚本先校验内嵌压缩包，再解包。外层文件的可信度取决于取得它的渠道。
+
+### 从源码安装
+
+在解压后的项目根目录执行。
+
+```bash
+sudo bash install.sh
+```
+
+也可以显式传入参数。第二条命令用于自行管理证书的场景。两个示例任选其一。
+
+```bash
+sudo bash install.sh edge.example.org --email admin@example.org --agree-tos
+sudo bash install.sh edge.example.org --cert-chain /path/fullchain.pem --cert-key /path/privkey.pem
+```
+
+`--agree-tos` 表示你已阅读并同意 [证书订阅协议](https://letsencrypt.org/repository/)。使用自有证书时需要可读、未加密、匹配的完整证书链和密钥，签发机构需受系统信任。将 `sudo proxyctl cert` 纳入原签发工具的成功续期钩子。
+
+| 初次安装参数 | 默认值或用途 |
+| --- | --- |
+| `--ipv4`、`--ipv6` | 从域名解析 IPv4，探测默认接口上的全局 IPv6。IPv6 出站不可用时可显式传入 `--ipv6 ''` |
+| `--interface` | 默认 IPv4 出口网卡。两种 IP 需共用此出口，才能完整统计网卡总量 |
+| `--ssh-port` | 追加要保留的 SSH 端口，可重复传入。程序也会探测 sshd 和当前 SSH 连接 |
+| `--label` | 节点标签，默认为 Gateway |
+| `--lanes`、`--lane-mbps` | 完整 Mihomo 配置默认 6 条下载连接通道，每条声明 162 Mbps |
+| `--cap-gb`、`--wire-gb` | 每月共享客户端上限 800 GB，公网接口保护值 1,800 GB。均按十进制计量 |
+
+安装完成后用 `sudo proxyctl check` 检查。新版本在原机运行 `sudo bash install.sh` 即可就地更新。更新沿用现有设置和凭据，保留本月账本，期间服务会短暂重连。不要删除计量文件来修改限额。需要改变当月上限时先阅读[安全说明](SECURITY.md)。
+
+## 面板与设备
+
+```bash
+sudo proxyctl
+```
+
+推荐使用 UTF-8 终端，窗口至少 80 列、24 行。面板默认每秒采样一次，按 Q 退出。直接运行 `sudo proxyctl stats` 可打印单次快照，`sudo proxyctl stats --json` 提供结构化汇总。地址、访问域名、密码和订阅令牌不会出现在该汇总中。
+
+| 按键 | 功能 |
+| --- | --- |
+| 1 | 查看客户端与网卡用量、速率趋势、连接和资源 |
+| 2、↑、↓ | 选择设备别名，查看 Hysteria 2 与 AnyTLS 的当前应用连接 |
+| 设备页的 A、L、X | 创建设备、查看所选订阅、撤销设备。主身份为 owner |
+| 3 | 查看网卡收发、队列丢包、ENA 限制计数、宿主机资源和服务内存 |
+| 4 | 查看证书有效期、同步状态、续期程序和安装包分发 |
+| 维护页的 U、F、B | 触发到期检查、重新加载证书、重启两种协议 |
+| 维护页的 I、D、G、K | 查看校验安装命令、切换分发、更换安装地址、轮换全部凭据 |
+| L、C、R、Q | 查看订阅、检查服务、刷新、退出。变更类操作有二次确认 |
+
+**在线身份按正在转发的独立凭据计算。** 一套凭据在三台设备使用时只显示一个身份。空闲终端可能仍有底层会话，未必有应用连接。最近 60 秒状态只在打开面板时采样。所有设备共享同一个月度总额。
+
+将订阅分给朋友前，建议创建独立身份。每个身份都拥有独立的订阅令牌和两套协议密码。当前实现支持主身份和至多 64 个附加身份，性能取决于实际网络和实例资源。
+
+```bash
+sudo proxyctl device add phone
+sudo proxyctl device link phone
+sudo proxyctl device list
+sudo proxyctl device revoke phone
+```
+
+## 客户端选择
+
+`sudo proxyctl link` 输出主订阅。优先在客户端使用「远程配置」或「导入订阅」。请勿把链接交给在线转换网站。需要强制选择格式时使用下表中的命令，也可以给 `device link phone` 追加相同的格式参数。
+
+| 客户端或用途 | 获取方式 | 行为 |
+| --- | --- | --- |
+| Clash Verge Rev、现代 Mihomo、兼容的 Android 客户端 | `sudo proxyctl link clash` | 规则模式，自动选路，分开处理交互和并发下载 |
+| 内存或电量受限的设备 | `sudo proxyctl link lite` | 下载通道降到两条，使用自适应拥塞控制 |
+| 支持 sing-box 1.14 配置的手机或桌面应用 | `sudo proxyctl link singbox` | TUN 配置。启用后会改变设备路由，需要系统授权 |
+| Linux 或桌面本地代理 | `sudo proxyctl link mixed` | 仅监听 127.0.0.1 的 7890 端口 |
+| 只能导入节点的客户端 | `sudo proxyctl link uri` | Base64 节点集合。应用需自行提供分流与切换策略 |
+
+不同客户端的自动识别能力有差异。默认链接依据 User-Agent 返回 Mihomo、sing-box 或节点集合。旧版 Clash 内核可能缺少所需协议。首次获取地理规则库需要网络。若应用覆盖了模式、DNS、本机端口或订阅更新周期，以客户端当前设置为准。
+
+## 构建与验证
+
+原始代码使用 MIT 许可。sing-box、HAProxy、GeoIP 和 GeoSite 数据等依赖遵循各自的许可证。发布到个人仓库时无需上传任何实际配置。请在空目录输出单文件安装器，避免误覆盖已有发布包。
+
+```bash
+python3 -B src/release.py ../edge-proxy-install.sh
+python3 -m pip install -r requirements.txt
+bash test.sh
+sudo bash test.sh --kernel
+```
+
+Python 客户端和测试推荐使用 3.12 虚拟环境。内核测试在装有项目服务器依赖的 Ubuntu 主机运行，借助独立网络命名空间验证路由、TLS、计量、错误凭据和多设备并发。测试会创建临时证书，退出即销毁。
+
+[测试报告](docs/validation.md)记录了有效结果、低速样本和未覆盖范围。[网络与缓存](docs/architecture.md)包含可选的 HTTPS 分段下载和后台直连校准用法。项目自有代码采用 [MIT 许可](LICENSE)，第三方软件、规则库和证书服务沿用各自的条款。

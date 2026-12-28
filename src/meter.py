@@ -1,0 +1,293 @@
+#!/usr/bin/python3 -I
+"""Kernel byte accounting. Durable rolling grants prevent a reboot resetting the cap."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import datetime as dt
+import json
+import os
+import pwd
+import socket
+import subprocess as sp
+import time
+
+from base import CONFIG, ETC, RUN, SOCK, STATE, dump, load, put
+from firewall import TABLE, rules, valid_device
+
+LEDGER = STATE / "ledger.json"
+LIVE = RUN / "status.json"
+KEYS = ("client", "wire")
+# A prior grant is booked in full only when the kernel state was lost abnormally.
+STEP = {"client": 256 * 1024**2, "wire": 512 * 1024**2}
+
+
+def month():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
+
+
+def nft(text, check=False):
+    if text.startswith("list "):
+        return sp.run(
+            ["nft", "-j", text.replace("\n", ";")],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout
+    return sp.run(
+        ["nft"] + (["-c"] if check else []) + ["-f", "-"],
+        input=text + "\n",
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=5,
+    ).stdout
+
+
+def existing():
+    tables = nft("list tables").strip()
+    if not tables:
+        return False
+    return any(
+        x.get("table", {}).get("name") == TABLE and x["table"]["family"] == "inet"
+        for x in json.loads(tables)["nftables"]
+    )
+
+
+def counters():
+    req = "\n".join(
+        f"list {obj} inet {TABLE} {key}"
+        for obj, keys in (
+            ("quota", KEYS),
+            ("counter", ("up", "down", "refused", "invalid", "private_block", "rate_drop")),
+        )
+        for key in keys
+    )
+    text = nft(req).strip()
+    dec = json.JSONDecoder()
+    result, grants = {}, {}
+    while text:
+        data, n = dec.raw_decode(text)
+        text = text[n:].lstrip()
+        for item in data["nftables"]:
+            if "quota" in item:
+                q = item["quota"]
+                if not q["inv"]:
+                    raise RuntimeError("Unexpected quota direction")
+                result[q["name"]] = q.get("used", 0)
+                grants[q["name"]] = q["bytes"]
+            if "counter" in item:
+                c = item["counter"]
+                result[c["name"]] = c["bytes" if c["name"] in ("up", "down") else "packets"]
+    if not all(k in grants for k in KEYS) or not {"up", "down"} <= result.keys():
+        raise RuntimeError("Incomplete counters")
+    result["grants"] = grants
+    return result
+
+
+def limits(cfg, phase):
+    return {
+        "client": cfg["test_bytes"] if phase == "trial" else cfg["client_bytes"],
+        "wire": cfg["wire_bytes"],
+    }
+
+
+def grant(used, caps):
+    return {k: min(used[k] + STEP[k], caps[k]) for k in KEYS}
+
+
+def needs_credit(used, caps):
+    return any(
+        used["grants"][k] < caps[k] and used["grants"][k] - used[k] <= STEP[k] // 2 for k in KEYS
+    )
+
+
+def adjusted(used):
+    up = min(used["up"], used["client"])
+    return {**used, "up": up, "down": used["client"] - up}
+
+
+def prepare(phase, period, used, caps):
+    g = grant(used, caps)
+    return {
+        "phase": phase,
+        "month": period,
+        "grants": g,
+        "up": used["up"],
+        "last": {k: used[k] for k in KEYS},
+        "caps": caps,
+    }
+
+
+def reset(cfg, phase, period, used, present):
+    caps = limits(cfg, phase)
+    used = {k: min(int(used[k]), caps[k]) for k in KEYS} | {"up": int(used.get("up", 0))}
+    used = adjusted(used)
+    if min(used.values()) < 0:
+        raise ValueError("Negative counter")
+    record = prepare(phase, period, used, caps)
+    text = rules(
+        cfg,
+        pwd.getpwnam("sing-box").pw_uid,
+        record["grants"],
+        used,
+        used["up"],
+        used["down"],
+        existing=present,
+    )
+    nft(text, check=True)
+    # If the process dies between writes, recover from the pre-debited grant.
+    put(LEDGER, dump({**record, "pending": True}))
+    nft(text)
+    put(LEDGER, dump(record))
+    return record
+
+
+def reserve(cfg, state, used):
+    next_state = prepare(state["phase"], state["month"], used, state["caps"])
+    put(LEDGER, dump(next_state))
+    nft(
+        "\n".join(
+            f"add quota inet {TABLE} {k} {{ over {v} bytes; }}"
+            for k, v in next_state["grants"].items()
+        )
+    )
+    return next_state
+
+
+def baseline(cfg):
+    dev = valid_device(cfg["interface"])
+    for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+        iface, _, cols = line.rpartition(":")
+        if iface.strip() == dev:
+            fields = cols.split()
+            return int(fields[0]) + int(fields[8])
+    raise RuntimeError("No accounting interface")
+
+
+def recover(record):
+    # A clean poweroff seals the meter before saving. A sudden outage uses
+    # the upper bound, never a stale sample that would mint extra credit.
+    return {**record.get("sealed", record["grants"]), "up": record["up"]}
+
+
+def initialize(cfg, trial=False):
+    present = existing()
+    if not LEDGER.exists():
+        if present or (STATE / "commissioned").exists():
+            raise RuntimeError("Missing ledger. Recovery required")
+        phase = "trial" if trial else "live"
+        state = reset(cfg, phase, month(), {"client": 0, "wire": baseline(cfg)}, False)
+        put(STATE / "commissioned", "1\n")
+        return state
+    old = load(LEDGER)
+    if old["month"] > month():
+        raise RuntimeError("Clock went backwards")
+    if old["month"] != month():
+        return reset(cfg, old["phase"], month(), dict(client=0, wire=0), present)
+    if old["caps"] != limits(cfg, old["phase"]):
+        raise RuntimeError("Active month limits changed. Refusing to reset counters")
+    if present and not old.get("pending") and "sealed" not in old:
+        live = adjusted(counters())
+        if all(
+            old["last"][k] <= live[k] <= old["grants"][k] and live["grants"][k] <= old["grants"][k]
+            for k in KEYS
+        ):
+            return old
+    return reset(cfg, old["phase"], month(), recover(old), present)
+
+
+def publish(used, state, update=True):
+    data = adjusted(used)
+    data.update(month=state["month"], phase=state["phase"], caps=state["caps"], at=int(time.time()))
+    if update:
+        put(LIVE, dump(data), durable=False)
+    return data
+
+
+def push(data):
+    """Private administrative Unix socket. No listener, credentials or URLs in logs."""
+    fields = {"up": data["up"], "down": data["down"], "total": data["caps"]["client"]}
+    payload = ";".join(f"set map {ETC}/usage.map {k} {int(v)}" for k, v in fields.items()) + "\n"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        s.connect(SOCK)
+        s.sendall(payload.encode())
+        s.shutdown(socket.SHUT_WR)
+        resp = b"".join(iter(lambda: s.recv(2048), b""))
+        if resp.strip():
+            raise OSError("HAProxy refused map update")
+
+
+def run(cfg):
+    state = initialize(cfg)
+    lastpush = 0
+    while True:
+        if month() > state["month"]:
+            state = reset(cfg, state["phase"], month(), dict(client=0, wire=0), True)
+        used = counters()
+        if any(used["grants"][k] > state["grants"][k] or used[k] < state["last"][k] for k in KEYS):
+            raise RuntimeError("Untrusted accounting state")
+        if needs_credit(used, state["caps"]):
+            state = reserve(cfg, state, adjusted(used))
+        if time.monotonic() - lastpush >= 3 or not lastpush:
+            data = publish(used, state)
+            try:
+                push(data)
+                lastpush = time.monotonic()
+            except OSError:
+                lastpush = 0
+        time.sleep(0.45)
+
+
+def seal():
+    # Stop serving the data plane before the final durable checkpoint.
+    if not LEDGER.exists() or not existing():
+        return
+    state = load(LEDGER)
+    if state.get("pending"):
+        return
+    nft(f"""insert rule inet {TABLE} input udp dport 443 drop
+insert rule inet {TABLE} output udp sport 443 drop
+insert rule inet {TABLE} output oifname "lo" tcp dport 16080 drop
+insert rule inet {TABLE} output oifname "lo" tcp sport 16080 drop""")
+    v = adjusted(counters())
+    if any(v[k] < state["last"][k] for k in KEYS):
+        raise RuntimeError("Counter rollback")
+    state.update(sealed={k: v[k] for k in KEYS}, up=v["up"])
+    put(LEDGER, dump(state))
+
+
+def main():
+    if os.geteuid():
+        sys.exit("root required")
+    cfg = load(CONFIG)
+    action = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if action == "status":
+        print(dump(publish(counters(), load(LEDGER), False)))
+        return
+    if action == "serve":
+        run(cfg)
+    elif action == "seal":
+        seal()
+    elif action == "start":
+        state = initialize(cfg, (ETC / "trial").exists())
+        publish(counters(), state)
+    elif action == "commission":
+        state = load(LEDGER)
+        if state["phase"] != "trial" or "sealed" not in state:
+            raise RuntimeError("Commission only once from a stopped test instance")
+        reset(cfg, "live", month(), dict(client=0, wire=state["sealed"]["wire"]), existing())
+        (ETC / "trial").unlink(missing_ok=True)
+    else:
+        raise ValueError(action)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except sp.CalledProcessError as e:
+        print((e.stderr or "nft operation failed")[:1200], file=sys.stderr)
+        sys.exit(1)

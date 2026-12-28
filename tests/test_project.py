@@ -1,0 +1,188 @@
+import base64
+import hashlib
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(root / "src"), str(root / "client")]
+from decisions import Cache, approved, decide
+from fetch import urlcheck
+from firewall import rules
+from generate import credentials, device_id, rendered, validate
+from profiles import make, native
+from smart import plan
+
+CFG = dict(
+    domain="edge.example.org",
+    ipv4="192.0.2.45",
+    ipv6="2001:db8::45",
+    label="Lab",
+    interface="eth0",
+    lanes=6,
+    lane_mbps=162,
+    ssh_ports=[22],
+    cert_chain="/ca/chain",
+    cert_key="/ca/key",
+    client_bytes=800_000_000_000,
+    test_bytes=200_000_000_000,
+    wire_bytes=1_800_000_000_000,
+)
+
+
+class ProfileTest(unittest.TestCase):
+    def test_v4_and_v6(self):
+        for cfg in [CFG, {**CFG, "ipv6": ""}]:
+            for lite in [True, False]:
+                obj = make(cfg, lite)
+                names = {n["name"] for n in obj["proxies"]}
+                names.update(g["name"] for g in obj["proxy-groups"])
+                self.assertEqual(len(names), len(obj["proxies"]) + len(obj["proxy-groups"]))
+                for group in obj["proxy-groups"]:
+                    self.assertTrue(group["proxies"] and set(group["proxies"]) <= names)
+                for node in obj["proxies"]:
+                    self.assertTrue(node["server"] and not node["skip-cert-verify"])
+                    self.assertEqual(node["sni"], cfg["domain"])
+                self.assertTrue(obj["geo-auto-update"])
+                self.assertFalse(obj["allow-lan"])
+                self.assertEqual(obj["rules"][-1], "MATCH,Lab")
+                self.assertIn("GEOIP,CN,DIRECT", obj["rules"])
+                self.assertIn("GEOSITE,cn,DIRECT", obj["rules"])
+                self.assertNotIn("IP-CIDR6,/128,DIRECT,no-resolve", obj["rules"])
+
+    def test_credentials(self):
+        primary = credentials()
+        guest = credentials()
+        out, front, sb = rendered(CFG, primary, {"phone": guest})
+        self.assertNotIn(primary["AT"], front)
+        self.assertNotIn(primary["HY"], front)
+        self.assertIn(hashlib.sha256(guest["AT"].encode()).hexdigest(), front)
+        self.assertIn(primary["TOKEN"], front)
+        self.assertNotIn(primary["TOKEN"], out["index.html"])
+        self.assertNotIn(primary["HY"], out["device-phone-profile.yaml"])
+        self.assertNotIn(guest["HY"], out["profile.yaml"])
+        self.assertIn(guest["HY"], out["device-phone-native.json"])
+        self.assertEqual(len(base64.b64decode(out["urls.txt"]).splitlines()), 4)
+        self.assertEqual(len(json.loads(sb)["inbounds"][0]["users"]), 2)
+        with self.assertRaises(ValueError):
+            rendered(CFG, primary, {"new": primary})
+
+    def test_native_avoids_waiting_on_known_names(self):
+        for tun in (True, False):
+            p = native(CFG, credentials(), tun)
+            path = p["route"]["rules"]
+            self.assertEqual(path[0], dict(port=53, action="hijack-dns"))
+            inspect = next(r for r in path if r.get("action") == "sniff")
+            self.assertEqual(inspect["timeout"], "80ms")
+            self.assertEqual(inspect["mode"], "and")
+            self.assertTrue(
+                any(r.get("invert") and r.get("domain_regex") for r in inspect["rules"])
+            )
+            self.assertTrue(all(not n.get("tls", {}).get("insecure") for n in p["outbounds"]))
+            self.assertNotIn("clash_api", p.get("experimental", {}))
+            direct = next(x for x in p["outbounds"] if x["type"] == "direct")
+            self.assertEqual(direct["domain_resolver"]["server"], "local-dns")
+            self.assertEqual(sum(bool(x.get("race")) for x in p["dns"]["rules"]), 2)
+            self.assertEqual(p["dns"]["rules"][-1]["server"], "cn-reserve")
+
+    def test_bad_settings(self):
+        for k, v in [
+            ("interface", "lo"),
+            ("domain", "edge.example.org\nbind *:80"),
+            ("label", "a/b"),
+            ("lanes", 99),
+            ("wire_bytes", 100),
+            ("ssh_ports", [443]),
+            ("cert_key", "relative"),
+        ]:
+            with self.assertRaises(ValueError):
+                validate({**CFG, k: v})
+        with self.assertRaises(ValueError):
+            device_id("../../etc")
+        with self.assertRaises(ValueError):
+            device_id("owner")
+
+    def test_isolation(self):
+        cfg = make(CFG)
+        cfg.update(
+            {
+                "tun": {"enable": True},
+                "allow-lan": True,
+                "external-ui": "unwanted",
+                "listeners": [{"port": 443}],
+            }
+        )
+        new, g, main, ports = plan(cfg, ["https://example.org/"], 37977, None)
+        self.assertNotIn("tun", new)
+        self.assertNotIn("external-ui", new)
+        self.assertFalse(new["allow-lan"])
+        self.assertTrue(all(x["listen"] == "127.0.0.1" for x in new["listeners"]))
+        self.assertEqual(new["proxy-groups"][-1]["proxies"][0], main)
+
+    def test_filter(self):
+        text = rules(CFG, 888, dict(client=8000, wire=18000), dict(client=0, wire=0))
+        self.assertNotIn("flush ruleset", text)
+        self.assertIn("type filter hook input", text)
+        self.assertIn("169.254.0.0/16", text)
+        self.assertIn("fc00::/7", text)
+        with self.assertRaises(ValueError):
+            rules(CFG, 0, {}, {})
+
+
+class DecisionTest(unittest.TestCase):
+    def test_policy(self):
+        for url in [
+            "http://example.org/",
+            "https://localhost/",
+            "https://admin.example.org/",
+            "https://127.0.0.1/",
+            "https://test.net/x?a=b",
+            "https://x:y@host.net/",
+            "https://chatgpt.com/",
+            "https://[::1]/",
+            "https://test.net:8443/",
+        ]:
+            with self.assertRaises(ValueError):
+                approved(url)
+        self.assertEqual(approved("https://example.org/a.txt"), ("example.org", "/a.txt"))
+        with self.assertRaises(ValueError):
+            urlcheck("http://insecure.example.org/")
+        with self.assertRaises(ValueError):
+            urlcheck("https://169.254.169.254/")
+
+    def test_comparison(self):
+        pair = (("same", 40), ("same", 110))
+        self.assertEqual(decide([pair] * 3), (True, "fast"))
+        self.assertEqual(decide([pair] * 2), (False, "failure"))
+        self.assertFalse(decide([pair, pair, (("same", 120), ("same", 90))])[0])
+        self.assertFalse(decide([(("same", 90), ("same", 110))] * 3)[0])
+        self.assertFalse(decide([(("bad", 10), ("ok", 150))] * 3)[0])
+        self.assertFalse(decide([((None, "blocked"), ("ok", 150))] * 3)[0])
+
+    def test_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "cache.sqlite3"
+            c = Cache(path)
+            h = "https://example.org/file.txt"
+            k = c.key(b"home", h)
+            k2 = c.key(b"cell", h)
+            t = int(time.time())
+            c.put(k, True, "fast", t)
+            self.assertEqual(c.get(k, t + 2)[0], 1)
+            self.assertIsNone(c.get(k2, t))
+            self.assertIsNone(c.get(k, t + 1800))
+            v = c.put(k, False, "failure", t)
+            self.assertGreater(c.put(k, False, "failure", t), v)
+            c.close()
+            self.assertNotIn(h.encode(), path.read_bytes())
+            c = Cache(path)
+            self.assertEqual(c.key(b"home", h), k)
+            self.assertEqual(c.get(k, t + 2)[0], 0)
+            c.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

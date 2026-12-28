@@ -1,0 +1,38 @@
+[Unit]
+Description=Private gateway byte quota and kernel rules
+Wants=network-online.target
+After=network-online.target nftables.service ufw.service
+Before=sing-box.service haproxy.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/python3 -I -B /opt/edge-proxy/src/meter.py start
+ExecStartPre=/usr/bin/python3 -I -B /opt/edge-proxy/src/network.py
+ExecStart=/usr/bin/python3 -I -B /opt/edge-proxy/src/meter.py serve
+ExecStopPost=/usr/bin/python3 -I -B /opt/edge-proxy/src/meter.py seal
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+StateDirectory=edge-meter
+StateDirectoryMode=0700
+RuntimeDirectory=edge-meter
+RuntimeDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+LimitCORE=0
+MemoryMax=96M
+
+[Install]
+WantedBy=multi-user.target

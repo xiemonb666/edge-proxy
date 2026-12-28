@@ -1,0 +1,245 @@
+{
+  "log": {
+    "disabled": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "https",
+        "tag": "secure",
+        "server": "1.1.1.1",
+        "tls": {
+          "enabled": true,
+          "server_name": "cloudflare-dns.com"
+        }
+      },
+      {
+        "type": "https",
+        "tag": "secondary",
+        "server": "2606:4700:4700::1001",
+        "tls": {
+          "enabled": true,
+          "server_name": "cloudflare-dns.com"
+        }
+      }
+    ],
+    "rules": [
+      {
+        "action": "evaluate",
+        "server": "secure",
+        "tag": "a",
+        "timeout": "350ms",
+        "remove_client_subnet": true
+      },
+      {
+        "domain_suffix": [
+          "openai.com",
+          "chatgpt.com",
+          "oaistatic.com",
+          "oaiusercontent.com",
+          "google.com",
+          "googleapis.com",
+          "gstatic.com",
+          "anthropic.com",
+          "claude.ai",
+          "claude.com",
+          "huggingface.co",
+          "hf.co",
+          "github.com",
+          "githubusercontent.com",
+          "githubassets.com",
+          "docker.io",
+          "pytorch.org",
+          "pythonhosted.org"
+        ],
+        "match_response": "a",
+        "response_rcode": "NOERROR",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "domain_suffix": [
+          "openai.com",
+          "chatgpt.com",
+          "oaistatic.com",
+          "oaiusercontent.com",
+          "google.com",
+          "googleapis.com",
+          "gstatic.com",
+          "anthropic.com",
+          "claude.ai",
+          "claude.com",
+          "huggingface.co",
+          "hf.co",
+          "github.com",
+          "githubusercontent.com",
+          "githubassets.com",
+          "docker.io",
+          "pytorch.org",
+          "pythonhosted.org"
+        ],
+        "action": "evaluate",
+        "server": "secondary",
+        "tag": "b",
+        "speculative": true,
+        "timeout": "1200ms",
+        "remove_client_subnet": true
+      },
+      {
+        "domain_suffix": [
+          "openai.com",
+          "chatgpt.com",
+          "oaistatic.com",
+          "oaiusercontent.com",
+          "google.com",
+          "googleapis.com",
+          "gstatic.com",
+          "anthropic.com",
+          "claude.ai",
+          "claude.com",
+          "huggingface.co",
+          "hf.co",
+          "github.com",
+          "githubusercontent.com",
+          "githubassets.com",
+          "docker.io",
+          "pytorch.org",
+          "pythonhosted.org"
+        ],
+        "match_response": "b",
+        "response_rcode": "NOERROR",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "match_response": "a",
+        "response_rcode": "NOERROR",
+        "action": "respond"
+      },
+      {
+        "match_response": "a",
+        "response_rcode": "NXDOMAIN",
+        "action": "respond"
+      },
+      {
+        "action": "route",
+        "server": "secondary",
+        "timeout": "2s",
+        "remove_client_subnet": true
+      }
+    ],
+    "final": "secure",
+    "strategy": "prefer_ipv4",
+    "cache_capacity": 8192,
+    "optimistic": {
+      "enabled": true,
+      "timeout": "30s"
+    },
+    "timeout": "3s"
+  },
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "quic",
+      "listen": "::",
+      "listen_port": 443,
+      "users": [
+        {
+          "name": "user",
+          "password": "@HY@"
+        }
+      ],
+      "ignore_client_bandwidth": false,
+      "bbr_profile": "standard",
+      "tls": {
+        "enabled": true,
+        "server_name": "@DOMAIN@",
+        "alpn": [
+          "h3"
+        ],
+        "min_version": "1.3",
+        "certificate_path": "/etc/edge-proxy-tls/fullchain.pem",
+        "key_path": "/etc/edge-proxy-tls/privkey.pem"
+      },
+      "masquerade": {
+        "type": "proxy",
+        "url": "http://127.0.0.1:16081",
+        "rewrite_host": false
+      }
+    },
+    {
+      "type": "anytls",
+      "tag": "tcp",
+      "listen": "127.0.0.1",
+      "listen_port": 16080,
+      "users": [
+        {
+          "name": "user",
+          "password": "@AT@"
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "internet"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "secure",
+    "rules": [
+      {
+        "port": [
+          25,
+          135,
+          137,
+          138,
+          139,
+          445
+        ],
+        "action": "reject"
+      },
+      {
+        "domain_suffix": [
+          "localhost",
+          ".local",
+          ".internal",
+          ".home.arpa",
+          ".localhost"
+        ],
+        "action": "reject"
+      },
+      {
+        "action": "resolve",
+        "strategy": "prefer_ipv4"
+      },
+      {
+        "ip_is_private": true,
+        "action": "reject"
+      },
+      {
+        "ip_cidr": [
+          "0.0.0.0/8",
+          "100.64.0.0/10",
+          "169.254.0.0/16",
+          "198.18.0.0/15",
+          "224.0.0.0/3",
+          "::/128",
+          "::1/128",
+          "fc00::/7",
+          "fe80::/10",
+          "ff00::/8",
+          "192.0.2.0/24",
+          "198.51.100.0/24",
+          "203.0.113.0/24",
+          "2001:db8::/32",
+          "64:ff9b::/96",
+          "64:ff9b:1::/48"
+        ],
+        "action": "reject"
+      }
+    ],
+    "final": "internet"
+  }
+}
