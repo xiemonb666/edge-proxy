@@ -1,6 +1,6 @@
 # Edge Proxy
 
-[简体中文](README.md) · [Release v1.2.0](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.2.0) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
+[简体中文](README.md) · [Release v1.2.1](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.2.1) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
 
 A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. It serves Hysteria 2 over UDP and AnyTLS over TCP on port 443. The console runs over SSH. Each device can receive its own revocable subscription and both transports share a monthly data budget.
 
@@ -10,6 +10,11 @@ A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. I
 - **Limits** default to 800 decimal GB of client traffic and a separate 1,800 GB interface guard per UTC calendar month. Metering includes overhead. Provider accounting can differ.
 
 Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public service name. It remains visible along with the IP, packet lengths and timing. Plain URI lists and older profiles do not carry these ECH settings. Refresh an existing subscription after upgrading.
+
+## Changes in v1.2.1
+
+- The Download selector defaults to an independent adaptive path. Fast transfer keeps the earlier parallel pool for high-capacity networks. A low-bandwidth Hysteria 2 option targets 3 Mbps on constrained links. Keep certificate verification enabled. Verify the current selection after updating.
+- The file client backs off after repeated transport failures, respects partial progress with a new worker count and uses throughput from the same file to assess slow ranges. This does not change browser download behavior.
 
 ## Changes in v1.2
 
@@ -22,10 +27,10 @@ Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public s
 
 The installer builds the standard-library TLS service using a SHA-256 checked Go 1.27.5 toolchain in a temporary directory. Use a dedicated Ubuntu Server 24.04 machine with systemd and a domain pointing directly to its public IPv4 address. An optional AAAA record must lead to a working IPv6 address on the same server. Retain SSH and console recovery access. Allow TCP 80 for HTTP-01 renewal, TCP 443 and UDP 443 in the cloud firewall. The installer changes local firewall rules and network settings. Take a snapshot before installation. Existing public services may become inaccessible.
 
-The command below downloads the v1.2.0 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
+The command below downloads the v1.2.1 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.2.0/edge-proxy-install.sh' -o "$f"; echo '2edaef40d892f662ff8e3224ea24641fad255138ea6bb6fdaf65486fad66529e  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.2.1/edge-proxy-install.sh' -o "$f"; echo 'a9eaf6c6f8f0e44bc8936e97cbddbaa931d6982d1d56c1a85385f79b128a47a8  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
 Alternatively, unpack the source archive and run `sudo bash install.sh`. For an existing installation the installer preserves credentials, settings and the monthly ledger and briefly restarts services. New installations use Certbot with a deployment hook. A certificate supplied using `--cert-chain` and `--cert-key` requires a separate renewal job maintained by the operator.

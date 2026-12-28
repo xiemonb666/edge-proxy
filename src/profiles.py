@@ -186,6 +186,15 @@ def make(settings, lite=False, *, private=False):
     profile["proxies"].append(
         {**profile["proxies"][0], "name": "AnyTLS · Dual", "server": domain, "ip-version": "dual"}
     )
+    # Keep the ordinary download session separate from both interactive
+    # traffic and the optional pool of independent high-rate sessions.
+    adaptive = "DL · Adaptive"
+    gentle = "DL · Gentle 3 Mbps"
+    for name in (adaptive, gentle):
+        entry = {**profile["proxies"][1], "name": name, "server": domain, "ip-version": "dual"}
+        if name == gentle:
+            entry["down"] = "3 Mbps"
+        profile["proxies"].append(entry)
     test = {
         "url": "https://www.gstatic.com/generate_204",
         "expected-status": 204,
@@ -204,6 +213,21 @@ def make(settings, lite=False, *, private=False):
     grp.append(
         {
             "name": "Download",
+            "type": "select",
+            "proxies": ["Adaptive transfer", "Fast transfer", gentle, "AnyTLS · Dual"],
+        }
+    )
+    grp.append(
+        {
+            "name": "Adaptive transfer",
+            "type": "fallback",
+            "proxies": [adaptive, "AnyTLS · Dual", a6, a4],
+            **test,
+        }
+    )
+    grp.append(
+        {
+            "name": "Fast transfer",
             "type": "fallback",
             "proxies": ["Parallel", fast[1], fast[0], "AnyTLS · Dual", a6, a4],
             **test,
@@ -298,10 +322,10 @@ def native(settings, data, tun=True):
     addresses = [settings["ipv4"]] + ([settings["ipv6"]] if settings.get("ipv6") else [])
     nodes = []
 
-    def add(kind, addr, bulk=False):
+    def add(kind, addr, bulk=False, prefix="", rate=0):
         is_h = kind == "hysteria2"
         tag = (
-            ("DL-" if bulk else "")
+            (prefix or ("DL-" if bulk else ""))
             + ("HY" if is_h else "AT")
             + str(ipaddress.ip_address(addr).version)
         )
@@ -318,8 +342,8 @@ def native(settings, data, tun=True):
                 alpn=["h3"] if is_h else ["h2", "http/1.1"],
             ),
         )
-        if bulk:
-            n["down_mbps"] = settings["lane_mbps"]
+        if bulk or rate:
+            n["down_mbps"] = rate or settings["lane_mbps"]
         if not is_h:
             n.update(
                 idle_session_check_interval="30s", idle_session_timeout="90s", min_idle_session=0
@@ -333,6 +357,9 @@ def native(settings, data, tun=True):
     browse = [add("hysteria2", a) for a in addresses]
     tcp = [add("anytls", a) for a in addresses]
     bulk = [add("hysteria2", a, True) for a in addresses]
+
+    adaptive = [add("hysteria2", a, prefix="Adaptive-") for a in addresses]
+    gentle = add("hysteria2", addresses[0], prefix="Gentle-", rate=3)
 
     def urltest(tag, choices):
         return dict(
@@ -348,7 +375,9 @@ def native(settings, data, tun=True):
     outbounds = [
         dict(type="selector", tag="Proxy", outbounds=["Auto"] + browse + tcp),
         urltest("Auto", browse + tcp),
-        urltest("Download", bulk + tcp),
+        dict(type="selector", tag="Download", outbounds=["Adaptive transfer", "Fast transfer", gentle] + tcp),
+        urltest("Adaptive transfer", adaptive + tcp),
+        urltest("Fast transfer", bulk + tcp),
         *nodes,
         # A direct dialer resolves a CONNECT hostname using its own resolver,
         # independently of DNS rules for captured packets.

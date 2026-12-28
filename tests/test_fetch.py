@@ -154,28 +154,45 @@ class TestSegments(unittest.TestCase):
             self.assertEqual(get.call_count, 1)
             self.assertFalse(dest.exists())
 
+    def test_peer_relative_tail(self):
+        self.assertFalse(fetch.slow_tail(440000, 490000, 9 * fetch.MIB))
+        self.assertFalse(fetch.slow_tail(300000, 0, 80 * fetch.MIB))
+        self.assertTrue(fetch.slow_tail(500000, 9 * fetch.MIB, 4 * fetch.MIB))
+
+    def test_certificate_failure_not_retried(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(fetch, "metadata", return_value=(ORIGIN, len(DATA), HASH)),
+            patch.object(fetch, "request", side_effect=fetch.requests.exceptions.SSLError()) as req,
+        ):
+            dest = Path(d) / "model"
+            with self.assertRaises(fetch.requests.exceptions.SSLError):
+                fetch.fetch(ORIGIN, PROXY, dest, HASH, jobs=1)
+            self.assertEqual(req.call_count, 1)
+            self.assertFalse(dest.exists())
+
     def test_restart_after_all_retries(self):
         calls = []
 
         def get(s, method, url, h):
             lo, hi = map(int, h["Range"][6:].split("-"))
             calls.append(lo)
-            return Response(lo, hi, len(calls) <= 3)
+            return Response(lo, hi, len(calls) <= 6)
 
         with (
             tempfile.TemporaryDirectory() as d,
             patch.object(fetch, "metadata", return_value=(ORIGIN, len(DATA), HASH)),
             patch.object(fetch, "request", side_effect=get),
-            patch.object(fetch.time, "sleep"),
+            patch.object(fetch, "retry_delay", side_effect=lambda n, _: 0 if n < 5 else None),
         ):
             dest = Path(d) / "model"
             with self.assertRaises(ConnectionError):
                 fetch.fetch(ORIGIN, PROXY, dest, HASH, jobs=1)
             raw = (Path(d) / "model.edge-progress").read_bytes()
-            self.assertEqual(fetch.parse_checkpoint(raw, len(DATA), HASH)[1], {0: 3 * 32768})
-            result = fetch.fetch(ORIGIN, PROXY, dest, HASH)
-            self.assertEqual(calls, [0, 32768, 65536, 98304])
-            self.assertEqual(result["received"], len(DATA) - 98304)
+            self.assertEqual(fetch.parse_checkpoint(raw, len(DATA), HASH)[1], {0: 6 * 32768})
+            result = fetch.fetch(ORIGIN, PROXY, dest, HASH, jobs=3)
+            self.assertEqual(calls, [i * 32768 for i in range(7)])
+            self.assertEqual(result["received"], len(DATA) - 6 * 32768)
             self.assertEqual(dest.read_bytes(), DATA)
 
     def test_os_lock_and_forced_exit(self):

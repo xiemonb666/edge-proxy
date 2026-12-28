@@ -10,10 +10,12 @@ import math
 import os
 import re
 import shutil
+import statistics
 import stat
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -176,6 +178,102 @@ class _RetryRange(OSError):
     """An incomplete or slow HTTP range may be retried from the write cursor."""
 
 
+class _IncompleteRange(_RetryRange):
+    """The remote peer stopped before the promised range ended."""
+
+
+def _transient(exc):
+    errors = requests.exceptions
+    return isinstance(
+        exc, (_IncompleteRange, errors.Timeout, errors.ConnectionError, errors.ChunkedEncodingError)
+    ) and not isinstance(exc, errors.SSLError)
+
+
+class _TransferStopped(Exception):
+    """The originating exception is reported by another worker."""
+
+
+class TransferWindow:
+    """Start at full width. Halve at most once per cohort of congested GETs."""
+
+    def __init__(self, ceiling, transient, clock=time.monotonic):
+        if ceiling < 1:
+            raise ValueError("Empty window")
+        self.ceiling = self.limit = ceiling
+        self.stopped = threading.Event()
+        self._cv = threading.Condition()
+        self._active = self._epoch = self._successes = 0
+        self._suspect = self._failed_width = 0
+        self._rounds = 1
+        self._next_growth = 0
+        self._clock = clock
+        self._transient = transient
+
+    def cancel(self):
+        with self._cv:
+            self.stopped.set()
+            self._cv.notify_all()
+
+    @contextmanager
+    def slot(self):
+        with self._cv:
+            self._cv.wait_for(lambda: self.stopped.is_set() or self._active < self.limit)
+            if self.stopped.is_set():
+                raise _TransferStopped
+            self._active += 1
+            epoch = self._epoch
+        ok = congested = False
+        try:
+            yield
+            ok = True
+        except Exception as exc:
+            congested = self._transient(exc)
+            raise
+        finally:
+            with self._cv:
+                self._active -= 1
+                if epoch == self._epoch and not self.stopped.is_set():
+                    # A single bad connection on an otherwise healthy fast link
+                    # does not halve all traffic. Forget it after one clean wave.
+                    if congested and self.limit == self.ceiling >= 4 and not self._suspect:
+                        self._suspect = self.limit
+                    elif congested:
+                        self._suspect = 0
+                        # Do not probe a repeatedly failing width on every wave.
+                        if self.limit == self._failed_width:
+                            self._rounds = min(8, self._rounds * 2)
+                        else:
+                            self._failed_width, self._rounds = self.limit, 1
+                        self.limit = max(1, self.limit // 2)
+                        self._epoch += 1
+                        self._successes = 0
+                        self._next_growth = self._clock() + 2
+                    elif ok and self._suspect:
+                        self._suspect -= 1
+                    elif ok and self.limit < self.ceiling:
+                        self._successes += 1
+                        now = self._clock()
+                        rounds = self._rounds if self.limit + 1 == self._failed_width else 1
+                        if self._successes >= self.limit * rounds and now >= self._next_growth:
+                            self.limit += 1
+                            self._successes = 0
+                            self._next_growth = now + 2
+                self._cv.notify_all()
+
+
+def slow_tail(rate, reference, remaining):
+    # Do not reconnect just because the entire path is slow. Compare only
+    # against recently completed, sufficiently large ranges from this file.
+    return rate < min(3 * MIB, reference / 4) and remaining / max(1, rate) > 3
+
+
+def retry_delay(attempt, transient):
+    """Zero-based failed attempt. None means to surface this exception."""
+    if attempt >= (5 if transient else 2):
+        return None
+    return 0.25 * (2**attempt)
+
+
 def safe_partial(path, stream=None):
     info = path.lstat()
     if (
@@ -286,7 +384,8 @@ def fetch(url, proxy, dest, expected="", jobs=None, part_mib=None, detail=False)
     with session(proxy) as s:
         target, total, digest = metadata(s, url, expected.lower())
     # Avoid a final round where all but one or two lanes sit idle.
-    automatic = jobs is None and part_mib is None
+    # A resumed download keeps the original range layout even if concurrency changes.
+    keep_layout = part_mib is None
     jobs, part = sizing(total, jobs, part_mib)
     temp = dest.with_name(dest.name + ".edge-part")
     checkpoint = dest.with_name(dest.name + ".edge-progress")
@@ -311,7 +410,7 @@ def fetch(url, proxy, dest, expected="", jobs=None, part_mib=None, detail=False)
         if resume:
             raw = fp.read(MIB + 1)
             old, prefixes, slots = parse_checkpoint(raw, total, digest)
-            if (not automatic and old != part) or safe_partial(temp).st_size != total:
+            if (not keep_layout and old != part) or safe_partial(temp).st_size != total:
                 raise ValueError("Existing partial file has different parameters")
             part = old
             if not raw.endswith(b"\n"):
@@ -374,10 +473,13 @@ def _transfer(
     done = {i for i, n in prefixes.items() if n == min(part, total - i * part)}
     # Separate streams provide bounded read-ahead. No changes to live HTTP
     # requests, per-site TLS settings, current system proxy, or the user's VPN.
-    stop = threading.Event()
+    window = TransferWindow(jobs, _transient)
+    stop = window.stopped
     mutex = threading.Lock()
     stats = {"received": 0, "first": None, "retries": 0}
     timing = []
+    reference_rates = []
+    deferred = []
     todo = iter(i for i in range(count) if i not in done)
 
     def worker():
@@ -386,28 +488,29 @@ def _transfer(
             while not stop.is_set():
                 with mutex:
                     idx = next(todo, None)
+                    received_at_start = stats["received"]
                 if idx is None:
                     break
                 lo = idx * part
                 hi = min(total, lo + part)
                 cur = lo + prefixes.get(idx, 0)
-                saved = cur
+                saved = initial = cur
                 begun = time.monotonic()
                 first = None
                 try:
-                    for attempt in range(3):
+                    for attempt in range(6):
                         try:
                             if stop.is_set():
                                 return
                             h = {"Range": f"bytes={cur}-{hi - 1}"}
                             if attempt:
                                 # Rebind through the next download lane. The original token
-                                # may have expired, so use the public URL on the last try.
+                                # may have expired, so use the public URL from the third try.
                                 s.close()
                                 with mutex:
                                     stats["retries"] += 1
                             from_byte = cur
-                            with request(s, "GET", target if attempt < 2 else url, h) as r:
+                            with window.slot(), request(s, "GET", target if attempt < 2 else url, h) as r:
                                 if (
                                     r.status_code != 206
                                     or r.headers.get("Content-Range")
@@ -436,28 +539,46 @@ def _transfer(
                                             save_prefix(fp, slots, idx, cur - lo)
                                             saved = cur
                                         stats["received"] += len(buf)
-                                        lagging = len(done) >= max(1, count - 2)
+                                        lagging = len(done) >= count - 2 and len(reference_rates) >= 3
+                                        expected_rate = statistics.median(reference_rates) if lagging else 0
                                     # A long, slow tail gets ONE retry for its unreceived
                                     # suffix, never a speculative duplicate request.
                                     age = time.monotonic() - sample
                                     if lagging and attempt == 0 and age >= 2 and hi - cur > 2 * MIB:
                                         rate = (cur - from_byte) / age
-                                        if rate < 3 * MIB and (hi - cur) / max(1, rate) > 3:
+                                        if slow_tail(rate, expected_rate, hi - cur):
                                             raise _RetryRange("Slow tail")
                                 if cur != hi:
-                                    raise _RetryRange("Interrupted range")
+                                    raise _IncompleteRange("Interrupted range")
                             break
                         # Local write errors must stop the job, not request the same bytes again.
-                        except (requests.RequestException, _RetryRange, ValueError):
-                            if attempt == 2 or cur >= hi:
-                                stop.set()
+                        except _TransferStopped:
+                            return
+                        except (requests.RequestException, _RetryRange, ValueError) as exc:
+                            if isinstance(exc, requests.exceptions.SSLError):
+                                window.cancel()
                                 raise
-                            time.sleep(0.25 * (2**attempt))
+                            delay = retry_delay(attempt, _transient(exc))
+                            if delay is None or cur >= hi:
+                                # Retire this worker after persistent transport failure.
+                                # Preserve progress on healthy peers, but fail fast on outage.
+                                if cur < hi and _transient(exc):
+                                    with mutex:
+                                        if stats["received"] - received_at_start > cur - initial:
+                                            deferred.append(exc)
+                                            return
+                                window.cancel()
+                                raise
+                            if stop.wait(delay):
+                                return
                 finally:
                     if saved < cur < hi:
                         with mutex:
                             save_prefix(fp, slots, idx, cur - lo)
                 with mutex:
+                    if not attempt and hi - initial >= 4 * MIB:
+                        reference_rates.append((hi - initial) / max(0.001, time.monotonic() - sample))
+                        del reference_rates[:-9]
                     timing.append(
                         (
                             idx,
@@ -475,7 +596,9 @@ def _transfer(
             for future in cf.as_completed(jobs_list):
                 future.result()
         finally:
-            stop.set()
+            window.cancel()
+    if deferred:
+        raise deferred[0]
     end = time.monotonic()
     safe_partial(temp)
     if len(done) != count or digest_file(temp) != digest:

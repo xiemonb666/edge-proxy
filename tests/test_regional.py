@@ -87,10 +87,32 @@ class Regional(unittest.TestCase):
                         profile = yaml.safe_load(body)
                         self.assertEqual(name.startswith("private"), "fallback" not in profile["dns"])
                         self.assertEqual(len(profile["proxies"]),
-                                         (5 if cfg["ipv6"] else 3)
+                                         (7 if cfg["ipv6"] else 5)
                                          + (2 if "lite" in name else cfg["lanes"]))
             self.assertEqual(len(sizes), 1)
             self.assertLessEqual(sizes.pop(), 28672)
+
+    def test_download_modes(self):
+        for v in (CFG, {**CFG, "ipv6": ""}):
+            for lite in (False, True):
+                for private in (False, True):
+                    p = make(v, lite, private=private)
+                    g = {n["name"]: n for n in p["proxy-groups"]}
+                    nodes = {n["name"]: n for n in p["proxies"]}
+                    self.assertEqual(g["Download"]["type"], "select")
+                    self.assertEqual(g["Download"]["proxies"][0], "Adaptive transfer")
+                    primary, backup = g["Adaptive transfer"]["proxies"][:2]
+                    self.assertNotIn("down", nodes[primary])
+                    self.assertEqual(nodes[primary]["type"], "hysteria2")
+                    self.assertEqual(nodes[backup]["type"], "anytls")
+                    self.assertEqual(nodes["DL · Gentle 3 Mbps"]["down"], "3 Mbps")
+                    self.assertEqual(g["Fast transfer"]["proxies"][0], "Parallel")
+                    for n in g["Parallel"]["proxies"]:
+                        self.assertEqual(nodes[n].get("down"), None if lite else "153 Mbps")
+            native_nodes = {n["tag"]: n for n in native(v, credentials(), True)["outbounds"]}
+            self.assertEqual(native_nodes["Download"]["outbounds"][0], "Adaptive transfer")
+            for n in native_nodes["Adaptive transfer"]["outbounds"]:
+                self.assertNotIn("down_mbps", native_nodes[n])
 
     def test_native_private_resolution(self):
         for tun in [False, True]:
