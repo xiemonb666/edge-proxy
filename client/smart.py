@@ -4,6 +4,7 @@
 import argparse
 import concurrent.futures as cf
 import contextlib
+import copy
 import hashlib
 import http.client
 import json
@@ -13,6 +14,7 @@ import secrets
 import shutil
 import socket
 import subprocess as sp
+import sys
 import tempfile
 import threading
 import time
@@ -21,6 +23,9 @@ from urllib.parse import quote
 
 import yaml
 from decisions import Cache, approved, measure, network_key
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from mihomo_rules import rulesets
 
 
 def port():
@@ -48,7 +53,14 @@ def plan(src, urls, listen, interface):
         "geox-url",
         "find-process-mode",
     )
-    cfg = {k: src[k] for k in allowed if k in src}
+    cfg = copy.deepcopy({k: src[k] for k in allowed if k in src})
+    if "rule-providers" in src:
+        # Only use shipped URLs and paths. Never run arbitrary provider
+        # definitions, external hooks or headers from the profile.
+        trusted = rulesets()
+        if src["rule-providers"] != trusted:
+            raise ValueError("Unexpected rule providers. Refresh the generated profile.")
+        cfg["rule-providers"] = trusted
     if cfg["mode"] != "rule" or any(
         x["type"] not in ("anytls", "hysteria2") or x.get("skip-cert-verify")
         for x in cfg["proxies"]
@@ -107,10 +119,27 @@ def select(controller, secret, tag, choice):
 
 
 @contextlib.contextmanager
-def engine(program, geo, cfg, failures, groups):
+def engine(program, geo, cfg, failures, groups, cache_dir=None):
     with tempfile.TemporaryDirectory(prefix="edge-") as work:
-        for filename in ("Country.mmdb", "geosite.dat"):
-            shutil.copyfile(Path(geo) / filename, Path(work) / filename)
+        sync = []
+        if "rule-providers" in cfg:
+            if cache_dir is not None:
+                base = Path(cache_dir) / "rules"
+                base.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if base.is_symlink():
+                    raise ValueError("Unsafe cache directory")
+                for rule in rulesets().values():
+                    active = Path(work) / rule["path"]
+                    cached = base / active.name
+                    active.parent.mkdir(exist_ok=True)
+                    if cached.is_file() and not cached.is_symlink() and 0 < cached.stat().st_size <= 16 * 1024**2:
+                        shutil.copy2(cached, active)
+                    sync.append((active, cached))
+        else:
+            if not geo:
+                raise ValueError("Pass --geo for a legacy profile")
+            for filename in ("Country.mmdb", "geosite.dat"):
+                shutil.copyfile(Path(geo) / filename, Path(work) / filename)
         opts = dict(creationflags=sp.CREATE_NO_WINDOW) if os.name == "nt" else {}
         proc = sp.Popen(
             [str(Path(program).resolve()), "-d", work, "-f", "-"],
@@ -152,6 +181,16 @@ def engine(program, geo, cfg, failures, groups):
                 proc.terminate()
             proc.wait(timeout=8)
             t.join(timeout=2)
+            for src, target in sync:
+                if src.is_symlink() or not src.is_file() or not 0 < src.stat().st_size <= 16 * 1024**2:
+                    continue
+                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tf:
+                    tmp = Path(tf.name)
+                try:
+                    shutil.copy2(src, tmp)
+                    tmp.replace(target)
+                finally:
+                    tmp.unlink(missing_ok=True)
             proc.stdout.close()
 
 
@@ -225,7 +264,7 @@ def main():
     p.add_argument("--core", required=True, type=Path)
     p.add_argument("--profile", required=True, type=Path, help="Locally saved trusted Mihomo YAML")
     p.add_argument(
-        "--geo", required=True, type=Path, help="Directory with GeoSite.dat and Country.mmdb"
+        "--geo", type=Path, help="GeoSite.dat and Country.mmdb directory for legacy profiles"
     )
     p.add_argument(
         "--site",
@@ -249,7 +288,7 @@ def main():
     failures = queue.Queue(maxsize=64)
     cache = Cache(a.cache)
     try:
-        with engine(a.core, a.geo, cfg, failures, groups) as proc:
+        with engine(a.core, a.geo, cfg, failures, groups, a.cache.parent) as proc:
             print("Local mixed proxy 127.0.0.1", a.listen, "system routes unchanged", flush=True)
             supervise(proc, cfg, groups, gw, ports, a.site, failures, cache, a.network, a.once)
     finally:

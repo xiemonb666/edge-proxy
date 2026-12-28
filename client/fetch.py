@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import shutil
+import stat
 import sys
 import threading
 import time
@@ -112,8 +114,55 @@ def digest_file(path):
     return h.hexdigest()
 
 
-def fetch(url, proxy, dest, expected="", jobs=6, part_mib=80, detail=False):
-    if not 1 <= jobs <= 12 or not 1 <= part_mib <= 128:
+def windows_sparse(stream, enable):
+    """Ask NTFS to allocate blocks on demand. Unsupported volumes fall back."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as win
+        import msvcrt
+
+        operation = ctypes.WinDLL("kernel32", use_last_error=True).DeviceIoControl
+        operation.argtypes = [
+            win.HANDLE, win.DWORD, win.LPVOID, win.DWORD,
+            win.LPVOID, win.DWORD, ctypes.POINTER(win.DWORD), win.LPVOID,
+        ]
+        operation.restype = win.BOOL
+        count = win.DWORD()
+        mark = ctypes.c_ubyte(bool(enable))
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        # FSCTL_SET_SPARSE + a one-byte FILE_SET_SPARSE_BUFFER.
+        return bool(operation(
+            handle, 0x000900C4, ctypes.byref(mark), 1, None, 0, ctypes.byref(count), None
+        ))
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+def prepare_file(stream, total, windows):
+    """Create the logical extent once. Never skip zero initialization."""
+    if windows and total >= 8 * MIB:
+        windows_sparse(stream, True)
+        stream.seek(total - 1)
+        if stream.write(b"\0") != 1:
+            raise OSError("Unable to size partial file")
+    else:
+        stream.truncate(total)
+
+
+def sizing(total, jobs=None, part_mib=None):
+    large = total >= 1024 * MIB
+    jobs = (12 if large else 6) if jobs is None else jobs
+    part_mib = (128 if large else 80) if part_mib is None else part_mib
+    waves = math.ceil(total / (jobs * part_mib * MIB))
+    return jobs, max(MIB, math.ceil(total / (jobs * waves)))
+
+
+def fetch(url, proxy, dest, expected="", jobs=None, part_mib=None, detail=False):
+    if (jobs is not None and not 1 <= jobs <= 12) or (
+        part_mib is not None and not 1 <= part_mib <= 128
+    ):
         raise ValueError("Invalid concurrency or part size")
     start = time.monotonic()
     dest = Path(dest)
@@ -122,28 +171,41 @@ def fetch(url, proxy, dest, expected="", jobs=6, part_mib=80, detail=False):
     with session(proxy) as s:
         target, total, digest = metadata(s, url, expected.lower())
     # Avoid a final round where all but one or two lanes sit idle.
-    waves = math.ceil(total / (jobs * part_mib * MIB))
-    part = max(MIB, math.ceil(total / (jobs * waves)))
+    automatic = jobs is None and part_mib is None
+    jobs, part = sizing(total, jobs, part_mib)
+    temp = dest.with_name(dest.name + ".edge-part")
+    checkpoint = dest.with_name(dest.name + ".edge-progress")
+    if checkpoint.is_symlink() or temp.is_symlink():
+        raise ValueError("Invalid temporary path")
+    saved = None
+    if checkpoint.exists():
+        if checkpoint.stat().st_size > MIB:
+            raise ValueError("Invalid checkpoint size")
+        lines = checkpoint.read_text("ascii").splitlines()
+        saved = json.loads(lines[0]) if lines else None
+        if not isinstance(saved, dict):
+            raise ValueError("Invalid checkpoint")
+        # Keep older block boundaries when the default policy changes.
+        old = saved.get("part")
+        if automatic and type(old) is int and MIB <= old <= 128 * MIB:
+            part = old
     count = math.ceil(total / part)
     if count > 65536:
         raise ValueError("Increase the part size")
-    temp = dest.with_name(dest.name + ".edge-part")
-    checkpoint = dest.with_name(dest.name + ".edge-progress")
     meta = {"size": total, "hash": digest, "part": part}
-    if checkpoint.is_symlink() or temp.is_symlink():
-        raise ValueError("Invalid temporary path")
-    if checkpoint.exists():
-        lines = checkpoint.read_text("ascii").splitlines()
-        if json.loads(lines[0]) != meta or temp.stat().st_size != total:
+    if saved is not None:
+        if saved != meta or temp.stat().st_size != total:
             raise ValueError("Existing partial file has different parameters")
         done = {int(l) for l in lines[1:] if l}
         if not done <= set(range(count)):
             raise ValueError("Invalid checkpoint")
     else:
+        if shutil.disk_usage(dest.parent).free < total:
+            raise OSError("Not enough free space for the complete file")
         with temp.open("xb") as out:
             if os.name != "nt":
                 os.fchmod(out.fileno(), 0o600)
-            out.truncate(total)
+            prepare_file(out, total, os.name == "nt")
         with checkpoint.open("x", encoding="ascii") as fp:
             fp.write(json.dumps(meta) + "\n")
         done = set()
@@ -245,6 +307,9 @@ def fetch(url, proxy, dest, expected="", jobs=6, part_mib=80, detail=False):
         raise ValueError("Hash mismatch. Discard both temporary files before another attempt.")
     # Atomic no-replace finalization on NTFS and Unix file systems.
     if os.name == "nt":
+        if temp.stat().st_file_attributes & stat.FILE_ATTRIBUTE_SPARSE_FILE:
+            with temp.open("r+b") as out:
+                windows_sparse(out, False)
         os.rename(temp, dest)
     else:
         os.link(temp, dest)
@@ -270,8 +335,8 @@ def main():
     parser.add_argument("dest", type=Path)
     parser.add_argument("--proxy", required=True)
     parser.add_argument("--sha256", default="")
-    parser.add_argument("--jobs", type=int, default=6)
-    parser.add_argument("--part-mib", type=int, default=80)
+    parser.add_argument("--jobs", type=int, help="1-12 concurrent ranges, automatic by size")
+    parser.add_argument("--part-mib", type=int, help="1-128 MiB per range, automatic by size")
     parser.add_argument("--detail", action="store_true")
     print(json.dumps(fetch(**vars(parser.parse_args()))))
 

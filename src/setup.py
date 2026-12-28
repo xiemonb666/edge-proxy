@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import meter
+import privacy
 from base import CONFIG, CREDS, ETC, SOURCE, STATE, dump, load, put
 from firewall import TABLE, valid_device
 from generate import validate
@@ -128,6 +129,7 @@ def register(cfg):
     memory = int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]) // 1024
     gomem = max(96, min(2048, int(memory * 0.28)))
     write(UNITS / "edge-meter.service", unit("edge-meter.service"), 0o644)
+    write(UNITS / "edge-tls.service", unit("edge-tls.service"), 0o644)
     write(
         UNITS / "sing-box.service.d/zz-edge-proxy.conf",
         unit("sing-box.conf").replace("@CPUS@", str(n)).replace("@MEM@", str(gomem)),
@@ -173,7 +175,7 @@ def deploy(args):
     os.makedirs(TLS, mode=0o750, exist_ok=True)
     os.chown(TLS, 0, grp.getgrnam("sing-box").gr_gid)
     os.chmod(TLS, 0o750)
-    for p in (DEST, DEST / "src", DEST / "assets", DEST / "units"):
+    for p in (DEST, DEST / "src", DEST / "assets", DEST / "units", DEST / "tlsfront", privacy.BIN.parent):
         if p.is_symlink():
             raise ValueError("Unsafe destination path")
         p.mkdir(parents=True, exist_ok=True)
@@ -183,7 +185,7 @@ def deploy(args):
     if "bbr" not in cmd("sysctl", "-n", "net.ipv4.tcp_available_congestion_control").split():
         raise RuntimeError("BBR unavailable")
     for p in (
-        [HA, SB, TLS / "fullchain.pem", TLS / "privkey.pem", CREDS]
+        [HA, SB, TLS / "fullchain.pem", TLS / "privkey.pem", CREDS, privacy.KEY, privacy.DISPATCH, privacy.HOST]
         + [
             ETC / f
             for f in (
@@ -205,7 +207,7 @@ def deploy(args):
         snapshot(p)
     oldactive = {
         n: sp.run(["systemctl", "is-active", "--quiet", n]).returncode == 0
-        for n in ("sing-box", "haproxy", "edge-meter")
+        for n in ("sing-box", "edge-tls", "haproxy", "edge-meter")
     }
     touched = False
     sysctl_old = {}
@@ -213,6 +215,12 @@ def deploy(args):
         fcntl.flock(fp, fcntl.LOCK_EX)
         try:
             register(cfg)
+            if not args.front_binary:
+                raise ValueError("Run the project installer to build the local TLS service")
+            front = Path(args.front_binary)
+            if front.is_symlink() or not front.is_file() or front.stat().st_uid != 0 or front.stat().st_mode & 0o022:
+                raise ValueError("Use a root-owned TLS executable from the installer")
+            write(privacy.BIN, front.read_bytes(), 0o755)
             if args.trial:
                 write(ETC / "trial", "test\n")
             if args.import_credentials:
@@ -227,14 +235,18 @@ def deploy(args):
             touched = True
             cmd("systemctl", "restart", "edge-meter")
             service("restart")
-            cmd("systemctl", "enable", "edge-meter", "sing-box", "haproxy", "vnstat")
+            cmd("systemctl", "enable", "edge-meter", "sing-box", "edge-tls", "haproxy", "vnstat")
             cmd("systemctl", "start", "vnstat")
             time.sleep(0.8)
-            for n in ("sing-box", "haproxy", "edge-meter"):
+            for n in ("sing-box", "edge-tls", "haproxy", "edge-meter"):
                 cmd("systemctl", "is-active", "--quiet", n)
         except BaseException:
             if touched:
                 sp.run(["systemctl", "stop", "edge-meter"], check=False)
+                if not oldactive["edge-tls"]:
+                    sp.run(["systemctl", "stop", "edge-tls"], check=False)
+                    if OLD.get(UNITS / "edge-tls.service") is None:
+                        sp.run(["systemctl", "disable", "edge-tls"], check=False)
             restore()
             sp.run(["systemctl", "daemon-reload"], check=False)
             if new and touched and meter.existing():
@@ -247,7 +259,7 @@ def deploy(args):
             for k, v in sysctl_old.items():
                 sp.run(["sysctl", "-q", "-w", k + "=" + v], check=False)
             if touched:
-                for unit in ("edge-meter", "sing-box", "haproxy"):
+                for unit in ("edge-meter", "sing-box", "edge-tls", "haproxy"):
                     sp.run(
                         ["systemctl", "restart" if oldactive[unit] else "stop", unit], check=False
                     )
@@ -265,11 +277,12 @@ def main():
     p.add_argument("--ssh-port", type=int, action="append")
     p.add_argument("--label", default="Gateway")
     p.add_argument("--lanes", type=int, default=6)
-    p.add_argument("--lane-mbps", type=int, default=162)
+    p.add_argument("--lane-mbps", type=int, default=153)
     p.add_argument("--cap-gb", type=int, default=800)
     p.add_argument("--wire-gb", type=int, default=1800)
     p.add_argument("--cert-chain")
     p.add_argument("--cert-key")
+    p.add_argument("--front-binary", help=argparse.SUPPRESS)
     p.add_argument("--import-credentials", help=argparse.SUPPRESS)
     p.add_argument("--trial", action="store_true", help=argparse.SUPPRESS)
     if os.geteuid():

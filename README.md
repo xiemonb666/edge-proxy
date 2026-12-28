@@ -4,9 +4,15 @@
 
 一个面向个人和小团队的双栈网关。Hysteria 2 走 UDP 443，AnyTLS 走 TCP 443。访客可以打开一个显示 UTC 与本地时间的示例页。管理员通过 SSH 运行 `sudo proxyctl`，查看实时流量、在线身份、证书和系统状态。
 
-**适合独立的 Ubuntu Server 24.04 主机**，支持 amd64 和 arm64。已在 amd64 上验证，arm64 安装路径尚未实机验证。服务端转发由 sing-box 和 HAProxy 完成，内核执行流量限制和队列调度。Python 用于安装、管理、计数维护和可选客户端工具。
+**适合独立的 Ubuntu Server 24.04 主机**，支持 amd64 和 arm64。已在 amd64 上验证，arm64 安装路径尚未实机验证。服务端转发由 sing-box、HAProxy 和 Go TLS 服务完成，内核执行流量限制和队列调度。Python 用于安装、管理、计数维护和可选客户端工具。
 
 [快速安装](#快速安装) · [面板与设备](#面板与设备) · [客户端选择](#客户端选择) · [网络与缓存](docs/architecture.md) · [测试结果](docs/validation.md) · [安全与恢复](SECURITY.md)
+
+## 新版功能
+
+- [Clash Verge 和 Clash Mi 使用指南](docs/clients.md)包含完整、轻量两种配置，使用自动更新的四份 MRS 规则。首次获取规则可以通过双栈 TCP 通道完成。
+- 现代配置启用 TLS 1.3 和 ECH，保留证书校验。网关公网域名、IP 和传输特征仍然可见。详情见[保护范围](docs/privacy.md)。
+- 从旧版升级后刷新一次订阅。订阅链接、已有设备和计量账本保持不变。只有 URI 的旧节点不包含 ECH 和分流配置。
 
 ## 快速安装
 
@@ -15,15 +21,17 @@
 3. 建议先做云快照并保留控制台入口。安装器管理本机入站策略、内核网络参数、流量表、服务和证书。其他公网入站服务可能被拦截。避免在已有面板、Docker 网关、负载均衡器或共享 Web 主机上运行。
 4. 选择下面一种方式，在服务器里执行。向导会询问域名、证书账户邮箱及订阅协议。确认后才会申请证书。域名不需要带 `https://` 或路径。
 
-### 从 GitHub 安装 v1.0.0
+### 从 GitHub 安装 v1.1.0
+
+安装器将下载经过 SHA-256 校验的 Go 1.27.5，在临时目录编译本机 TLS 进程。源码只依赖 Go 标准库。安装期间需要访问 Go 官方下载站和 GitHub。
 
 以下命令下载固定版本，校验 SHA-256，随后启动交互向导。只在准备好的独立服务器上使用。运行前应审查脚本来源。同一仓库提供的散列可验证文件一致性，无法独立证明发布者身份。
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.0.0/edge-proxy-install.sh' -o "$f"; echo 'f11fe326ff358978d2cc01d6aa6baac6ebb1403d7296cd52a644ce8f89950f94  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/edge-proxy-install.sh' -o "$f"; echo '67ce2f81d008c254b963e8ac6252125053e0d5540ec6c244cd9cb5e055639885  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
-[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.0.0/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.0.0/SHA256SUMS)
+[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/SHA256SUMS)
 
 仓库不提供可直接使用的订阅和演示服务器。安装后在自己的服务器运行 `sudo proxyctl`，按 L 获取订阅。网站为通用示例，未内置生产环境的域名或凭据。
 
@@ -73,7 +81,7 @@ sudo bash install.sh edge.example.org --cert-chain /path/fullchain.pem --cert-ke
 | `--interface` | 默认 IPv4 出口网卡。两种 IP 需共用此出口，才能完整统计网卡总量 |
 | `--ssh-port` | 追加要保留的 SSH 端口，可重复传入。程序也会探测 sshd 和当前 SSH 连接 |
 | `--label` | 节点标签，默认为 Gateway |
-| `--lanes`、`--lane-mbps` | 完整 Mihomo 配置默认 6 条下载连接通道，每条声明 162 Mbps |
+| `--lanes`、`--lane-mbps` | 完整 Mihomo 配置默认 6 条下载连接通道，每条声明 153 Mbps |
 | `--cap-gb`、`--wire-gb` | 每月共享客户端上限 800 GB，公网接口保护值 1,800 GB。均按十进制计量 |
 
 安装完成后用 `sudo proxyctl check` 检查。新版本在原机运行 `sudo bash install.sh` 即可就地更新。更新沿用现有设置和凭据，保留本月账本，期间服务会短暂重连。不要删除计量文件来修改限额。需要改变当月上限时先阅读[安全说明](SECURITY.md)。
@@ -114,7 +122,7 @@ sudo proxyctl device revoke phone
 
 | 客户端或用途 | 获取方式 | 行为 |
 | --- | --- | --- |
-| Clash Verge Rev、现代 Mihomo、兼容的 Android 客户端 | `sudo proxyctl link clash` | 规则模式，自动选路，分开处理交互和并发下载 |
+| Clash Verge Rev、Clash Mi、现代 Mihomo、兼容的 Android 客户端 | `sudo proxyctl link clash` | 规则模式，自动选路，分开处理交互和并发下载 |
 | 内存或电量受限的设备 | `sudo proxyctl link lite` | 下载通道降到两条，使用自适应拥塞控制 |
 | 支持 sing-box 1.14 配置的手机或桌面应用 | `sudo proxyctl link singbox` | TUN 配置。启用后会改变设备路由，需要系统授权 |
 | Linux 或桌面本地代理 | `sudo proxyctl link mixed` | 仅监听 127.0.0.1 的 7890 端口 |

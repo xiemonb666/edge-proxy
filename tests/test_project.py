@@ -23,7 +23,7 @@ CFG = dict(
     label="Lab",
     interface="eth0",
     lanes=6,
-    lane_mbps=162,
+    lane_mbps=153,
     ssh_ports=[22],
     cert_chain="/ca/chain",
     cert_key="/ca/key",
@@ -46,11 +46,23 @@ class ProfileTest(unittest.TestCase):
                 for node in obj["proxies"]:
                     self.assertTrue(node["server"] and not node["skip-cert-verify"])
                     self.assertEqual(node["sni"], cfg["domain"])
-                self.assertTrue(obj["geo-auto-update"])
+                providers = obj["rule-providers"]
+                self.assertEqual(set(providers), {"IPCN", "SitesCN", "SitesWorld", "SitesPrivate"})
+                self.assertEqual(providers["IPCN"]["behavior"], "ipcidr")
+                for provider in providers.values():
+                    self.assertEqual(provider["format"], "mrs")
+                    self.assertEqual(provider["interval"], 604800)
+                    self.assertEqual(provider["proxy"], "AnyTLS · Dual")
+                    self.assertTrue(provider["url"].startswith("https://raw.githubusercontent.com/MetaCubeX/"))
+                sync = next(x for x in obj["proxies"] if x["name"] == "AnyTLS · Dual")
+                self.assertEqual(sync["type"], "anytls")
+                self.assertEqual(sync["server"], cfg["domain"])
+                self.assertIn("rule-set:SitesCN", obj["dns"]["nameserver-policy"])
+                self.assertEqual(obj["hosts"][cfg["domain"]], [cfg["ipv4"], cfg["ipv6"]] if cfg["ipv6"] else cfg["ipv4"])
                 self.assertFalse(obj["allow-lan"])
                 self.assertEqual(obj["rules"][-1], "MATCH,Lab")
-                self.assertIn("GEOIP,CN,DIRECT", obj["rules"])
-                self.assertIn("GEOSITE,cn,DIRECT", obj["rules"])
+                self.assertIn("RULE-SET,IPCN,DIRECT", obj["rules"])
+                self.assertIn("RULE-SET,SitesCN,DIRECT", obj["rules"])
                 self.assertNotIn("IP-CIDR6,/128,DIRECT,no-resolve", obj["rules"])
 
     def test_credentials(self):
@@ -121,6 +133,10 @@ class ProfileTest(unittest.TestCase):
         self.assertFalse(new["allow-lan"])
         self.assertTrue(all(x["listen"] == "127.0.0.1" for x in new["listeners"]))
         self.assertEqual(new["proxy-groups"][-1]["proxies"][0], main)
+        self.assertEqual(new["rule-providers"], cfg["rule-providers"])
+        cfg["rule-providers"]["IPCN"]["url"] = "file:///bad"
+        with self.assertRaises(ValueError):
+            plan(cfg, ["https://example.org/"], 37977, None)
 
     def test_filter(self):
         text = rules(CFG, 888, dict(client=8000, wire=18000), dict(client=0, wire=0))

@@ -1,5 +1,6 @@
 """Check the information exposed by published templates and per-device profiles."""
 
+import base64
 import json
 import sys
 import unittest
@@ -10,6 +11,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import generate
 import release
+import privacy
 
 
 class PrivacyTests(unittest.TestCase):
@@ -22,7 +24,7 @@ class PrivacyTests(unittest.TestCase):
             interface="test0",
             ssh_ports=[22],
             lanes=6,
-            lane_mbps=162,
+            lane_mbps=153,
             client_bytes=800_000_000_000,
             wire_bytes=1_800_000_000_000,
             test_bytes=200_000_000_000,
@@ -85,9 +87,53 @@ class PrivacyTests(unittest.TestCase):
             self.assertNotIn("\\", p)
             self.assertFalse(p.endswith((".pem", ".key", ".db", ".yaml", ".log")))
             if "/" in p:
-                self.assertIn(p.split("/", 1)[0], {"src", "units", "assets"})
+                self.assertIn(p.split("/", 1)[0], {"src", "units", "assets", "tlsfront"})
         for bad in ("credentials.json", "settings.json", "devices.json", "ledger.json"):
             self.assertFalse(any(Path(p).name == bad for p in package))
+
+    def test_ech_key_separation_and_validation(self):
+        # Format test only. The integration suite also negotiates real keys.
+        secret = bytes(range(32))
+        domain = self.cfg["domain"].encode()
+        record = bytes(range(48, 92)) + bytes([len(domain)]) + domain + b"\0\0"
+        param = b"\xfe\r" + len(record).to_bytes(2, "big") + record
+        public = len(param).to_bytes(2, "big") + param
+        body = base64.b64encode(b"\0 " + secret + public)
+        key = b"-----BEGIN ECH KEYS-----\n" + body + b"\n-----END ECH KEYS-----\n"
+        ctx = privacy.context(self.cfg, key)
+        self.assertEqual(base64.b64decode(ctx["_ech_public"]), public)
+        self.assertNotIn("_ech_private", self.cfg)
+        files, front, raw = generate.rendered(ctx, self.owner, {"tablet": self.guest})
+        self.assertIn("in.sock", front)
+        self.assertIn("edge-v1.sock backup", front)
+        self.assertIn("ECH KEYS", raw)
+        for n, v in files.items():
+            v = v.encode() if isinstance(v, str) else v
+            self.assertNotIn(body, v, n)
+            self.assertNotIn(b"ECH KEYS", v, n)
+            if n.endswith(".yaml"):
+                for node in yaml.safe_load(v)["proxies"]:
+                    self.assertTrue(node["ech-opts"]["enable"])
+                    self.assertEqual(base64.b64decode(node["ech-opts"]["config"]), public)
+                    self.assertFalse(node["skip-cert-verify"])
+            if n.endswith(("native.json", "mixed.json")):
+                for node in json.loads(v)["outbounds"]:
+                    if node["type"] in ("anytls", "hysteria2"):
+                        self.assertEqual(node["tls"]["min_version"], "1.3")
+                        self.assertTrue(node["tls"]["ech"]["enabled"])
+                        self.assertFalse(node["tls"]["insecure"])
+        for bad in [key[:-19], key.replace(b"ECH KEYS", b"ECH CONFIGS"), b""]:
+            with self.assertRaises(ValueError):
+                privacy.context(self.cfg, bad)
+        with self.assertRaises(ValueError):
+            privacy.context({**self.cfg, "domain": "other.example.org"}, key)
+
+    def test_device_order_and_dispatch(self):
+        users = {"tablet": self.guest, "laptop": generate.credentials()}
+        initial = privacy.dispatch(self.owner, users)
+        self.assertEqual(initial, privacy.dispatch(self.owner, dict(sorted(users.items()))))
+        self.assertEqual(len(set(initial.splitlines())), 3)
+        self.assertNotIn(self.guest["AT"], initial)
 
 
 if __name__ == "__main__":

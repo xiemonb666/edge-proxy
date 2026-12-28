@@ -14,7 +14,7 @@ from base import ETC, load
 from firewall import valid_device
 
 SB = Path("/etc/sing-box/config.json")
-UNITS = ("edge-meter", "sing-box", "haproxy", "vnstat")
+UNITS = ("edge-meter", "sing-box", "edge-tls", "haproxy", "vnstat")
 ACCOUNT = re.compile(r"account-([a-z0-9][a-z0-9_-]{0,23})")
 
 

@@ -6,6 +6,8 @@ import json
 
 import yaml
 from base import SOURCE
+from privacy import public_pem
+from mihomo_rules import rulesets
 
 INTERACTIVE = [
     "chatgpt.com",
@@ -67,7 +69,7 @@ def make(settings, lite=False):
         "unified-delay": True,
         "find-process-mode": "off",
         "geodata-mode": False,
-        "hosts": {domain: ip4},
+        "hosts": {domain: [ip4, ip6] if ip6 else ip4},
         "dns": {
             "enable": True,
             "ipv6": True,
@@ -89,29 +91,15 @@ def make(settings, lite=False):
             "direct-nameserver": localdns[:],
             "direct-nameserver-follow-policy": True,
             "nameserver-policy": {
-                "geosite:private": ["system"],
-                "geosite:cn": localdns[:],
+                "rule-set:SitesPrivate": ["system"],
+                "rule-set:SitesCN": localdns[:],
                 "+.cn": localdns[:],
             },
             "nameserver": worldwide[:],
         },
         "proxies": [],
     }
-    # The destination databases are fetched over HTTPS, independently of
-    # the subscription. These URLs never contain a user's subscription token.
-    assets = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/"
-    profile.update(
-        {
-            "geo-auto-update": True,
-            "geo-update-interval": 168,
-            "geox-url": {
-                "geosite": assets + "geosite.dat",
-                "mmdb": assets + "country.mmdb",
-                "geoip": assets + "geoip.dat",
-                "asn": assets + "GeoLite2-ASN.mmdb",
-            },
-        }
-    )
+    profile["rule-providers"] = rulesets()
     for host in AUTH_RESOURCES:
         profile["dns"]["nameserver-policy"][host] = worldwide[:]
     grp = []
@@ -142,9 +130,11 @@ def make(settings, lite=False):
                 }
             )
         else:
-            n["handshake-timeout"] = 8
+            n["handshake-timeout"] = 1 if lane else 2
             if lane and down:
                 n["down"] = f"{down} Mbps"
+        if settings.get("_ech_public"):
+            n["ech-opts"] = {"enable": True, "config": settings["_ech_public"]}
         profile["proxies"].append(n)
         return label
 
@@ -154,11 +144,17 @@ def make(settings, lite=False):
     a6 = node(6, "A")
     browse = [h4, h6, a4, a6]
     fast = [node(4 if i % 2 == 0 else 6, "H", i + 1) for i in range(lanes)]
+    # The first update must work before the UDP health checks converge.
+    # A TCP dial to the TLS name uses the local address list, so fetching
+    # rule files has no dependency on DNS policy or an active UDP path.
+    profile["proxies"].append(
+        {**profile["proxies"][0], "name": "AnyTLS · Dual", "server": domain, "ip-version": "dual"}
+    )
     test = {
         "url": "https://www.gstatic.com/generate_204",
         "expected-status": 204,
         "interval": 600,
-        "timeout": 4000,
+        "timeout": 1350,
         "max-failed-times": 2,
         "lazy": True,
     }
@@ -167,13 +163,13 @@ def make(settings, lite=False):
         {"name": "Auto", "type": "fallback", "proxies": ["Low latency", h6, h4, a6, a4], **test}
     )
     grp.append(
-        {"name": "Low latency", "type": "url-test", "tolerance": 15, "proxies": [h6, h4], **test}
+        {"name": "Low latency", "type": "url-test", "tolerance": 15, "proxies": ["AnyTLS · Dual", h6, h4], **test}
     )
     grp.append(
         {
             "name": "Download",
             "type": "fallback",
-            "proxies": ["Parallel", fast[1], fast[0], a6, a4],
+            "proxies": ["Parallel", fast[1], fast[0], "AnyTLS · Dual", a6, a4],
             **test,
             "interval": 600,
         }
@@ -215,7 +211,7 @@ def make(settings, lite=False):
         "IP-CIDR6," + net + ",DIRECT,no-resolve"
         for net in ["::1/128", "fc00::/7", "fe80::/10", "ff00::/8"]
     )
-    rules.extend(["GEOSITE,private,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT"])
+    rules.extend(["RULE-SET,SitesPrivate,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT"])
     # Explicit rules keep latency-sensitive requests out of the download pool.
     for host in INTERACTIVE + AUTH_RESOURCES:
         rules.append("DOMAIN-SUFFIX," + host + ",Gateway")
@@ -225,10 +221,10 @@ def make(settings, lite=False):
     # missing from both site databases needs a routing-time lookup.
     rules.extend(
         [
-            "GEOSITE,cn,DIRECT",
-            "GEOIP,CN,DIRECT,no-resolve",
-            "GEOSITE,geolocation-!cn,Gateway",
-            "GEOIP,CN,DIRECT",
+            "RULE-SET,SitesCN,DIRECT",
+            "RULE-SET,IPCN,DIRECT,no-resolve",
+            "RULE-SET,SitesWorld,Gateway",
+            "RULE-SET,IPCN,DIRECT",
             "MATCH,Gateway",
         ]
     )
@@ -295,6 +291,9 @@ def native(settings, data, tun=True):
             n.update(
                 idle_session_check_interval="30s", idle_session_timeout="90s", min_idle_session=0
             )
+        if settings.get("_ech_public"):
+            n["tls"]["min_version"] = "1.3"
+            n["tls"]["ech"] = dict(enabled=True, config=public_pem(settings["_ech_public"]))
         nodes.append(n)
         return tag
 
@@ -477,6 +476,8 @@ def share_links(cfg, cred):
 def server(cfg, cred):
     obj = json.loads((SOURCE / "assets/server.json").read_text(encoding="utf8"))
     obj["inbounds"][0]["tls"]["server_name"] = cfg["domain"]
+    if cfg.get("_ech_private"):
+        obj["inbounds"][0]["tls"]["ech"] = dict(enabled=True, key=cfg["_ech_private"])
     for inbound in obj["inbounds"]:
         inbound["users"][0]["password"] = cred["HY" if inbound["type"] == "hysteria2" else "AT"]
     for rule in obj["route"]["rules"]:

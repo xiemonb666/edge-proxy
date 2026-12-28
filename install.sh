@@ -9,7 +9,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]];then
     echo 'sudo bash install.sh example.org --email admin@example.org --agree-tos'
     echo 'sudo bash install.sh example.org --cert-chain /path/fullchain.pem --cert-key /path/privkey.pem'
     echo '--label Gateway --interface eth0 --ssh-port 22 --ipv4 ADDRESS --ipv6 ADDRESS'
-    echo '--cap-gb 800 --wire-gb 1800 --lanes 6 --lane-mbps 162'
+    echo '--cap-gb 800 --wire-gb 1800 --lanes 6 --lane-mbps 153'
     exit 0
 fi
 [[ $EUID == 0 ]] || { echo 'Use sudo bash install.sh' >&2; exit 1; }
@@ -98,9 +98,21 @@ if [[ $first == no ]] && ! python3 -I -c 'import rich' 2>/dev/null; then
     (umask 022; apt-get update; apt-get install -y --no-install-recommends python3-rich)
 fi
 echo '━━ 3/4  验证转发内核并应用配置 ━━'
+tmp=$(mktemp -d /tmp/edge-build.XXXXXXXXXX)
+readonly tmp
+trap 'rm -rf -- "$tmp"' EXIT
+case "$arch" in
+    amd64) gohash=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;;
+    arm64) gohash=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;;
+esac
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --max-time 300 \
+    "https://go.dev/dl/go1.27.5.linux-$arch.tar.gz" -o "$tmp/go.tar.gz"
+printf '%s  %s\n' "$gohash" "$tmp/go.tar.gz" | sha256sum -c -
+tar -xzf "$tmp/go.tar.gz" -C "$tmp" --no-same-owner
+env -i PATH="$PATH" GOTOOLCHAIN=local GOENV=off GOCACHE="$tmp/cache" GOPATH="$tmp/path" \
+    CGO_ENABLED=0 GOMAXPROCS=2 "$tmp/go/bin/go" build -trimpath -buildvcs=false \
+    -ldflags="-s -w" -o "$tmp/edge-tls" ./tlsfront/main.go
 if ! command -v sing-box >/dev/null || [[ $(sing-box version | head -n 1) != "sing-box version $version" ]];then
-    tmp=$(mktemp -d)
-    trap 'rm -f -- "$tmp/sing-box.deb";rmdir -- "$tmp"' EXIT
     curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --max-time 180 \
         "https://github.com/SagerNet/sing-box/releases/download/v$version/sing-box_${version}_linux_${arch}.deb" -o "$tmp/sing-box.deb"
     printf '%s  %s\n' "$digest" "$tmp/sing-box.deb" | sha256sum -c -
@@ -109,7 +121,7 @@ fi
 if [[ $first == yes ]];then (umask 022; apt-get install -y --no-install-recommends haproxy); fi
 if [[ ! -e /etc/sing-box ]];then install -d -m 0755 /etc/sing-box;fi
 if [[ -n $domain ]];then args=("$domain" "${args[@]}");fi
-/usr/bin/python3 -I -B src/setup.py "${args[@]}"
+/usr/bin/python3 -I -B src/setup.py --front-binary "$tmp/edge-tls" "${args[@]}"
 echo '━━ 4/4  服务与流量保护检查 ━━'
 /usr/local/sbin/proxyctl check
 if [[ $first == yes && -z $chain ]];then systemctl enable --now certbot.timer;fi

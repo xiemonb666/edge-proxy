@@ -1,22 +1,24 @@
 # Edge Proxy
 
-[简体中文](README.md) · [Release v1.0.0](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.0.0) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
+[简体中文](README.md) · [Release v1.1.0](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.1.0) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
 
 A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. It serves Hysteria 2 over UDP and AnyTLS over TCP on port 443. The console runs over SSH. Each device can receive its own revocable subscription and both transports share a monthly data budget.
 
-- **Forwarding** uses sing-box and HAProxy. Linux handles queues and quota enforcement. Python is used for provisioning, accounting, administration and optional client utilities.
-- **Routing** supports GeoIP and GeoSite updates. The included regional policy sends local networks and identified mainland China destinations directly. A list of application-specific routes takes priority for some services.
-- **Clients** include modern Mihomo profiles, a lightweight preset, sing-box 1.14 TUN and loopback configurations, and URI lists. Some apps replace DNS or routing settings. Importing just the URI list does not install the routing policy.
+- **Forwarding** uses sing-box, HAProxy and an isolated Go TLS service. Linux handles queues and quota enforcement. Python is used for provisioning, accounting, administration and optional client utilities.
+- **Routing** uses four MRS rule providers cached by the client and refreshed weekly. The included regional policy sends local networks and identified mainland China destinations directly. A list of application-specific routes takes priority for some services.
+- **Clients** include [Clash Verge Rev and Clash Mi](docs/clients.md) profiles, a lightweight preset, sing-box 1.14 TUN and loopback configurations, and URI lists. Some apps replace DNS or routing settings. Importing just the URI list does not install the routing policy.
 - **Limits** default to 800 decimal GB of client traffic and a separate 1,800 GB interface guard per UTC calendar month. Metering includes overhead. Provider accounting can differ.
+
+Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public service name. It remains visible along with the IP, packet lengths and timing. Plain URI lists and older profiles do not carry these ECH settings. Refresh an existing subscription after upgrading.
 
 ## Install
 
-Use a dedicated Ubuntu Server 24.04 machine with systemd and a domain pointing directly to its public IPv4 address. An optional AAAA record must lead to a working IPv6 address on the same server. Retain SSH and console recovery access. Allow TCP 80 for HTTP-01 renewal, TCP 443 and UDP 443 in the cloud firewall. The installer changes local firewall rules and network settings. Take a snapshot before installation. Existing public services may become inaccessible.
+The installer builds the standard-library TLS service using a SHA-256 checked Go 1.27.5 toolchain in a temporary directory. Use a dedicated Ubuntu Server 24.04 machine with systemd and a domain pointing directly to its public IPv4 address. An optional AAAA record must lead to a working IPv6 address on the same server. Retain SSH and console recovery access. Allow TCP 80 for HTTP-01 renewal, TCP 443 and UDP 443 in the cloud firewall. The installer changes local firewall rules and network settings. Take a snapshot before installation. Existing public services may become inaccessible.
 
-The command below downloads the v1.0.0 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
+The command below downloads the v1.1.0 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.0.0/edge-proxy-install.sh' -o "$f"; echo 'f11fe326ff358978d2cc01d6aa6baac6ebb1403d7296cd52a644ce8f89950f94  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.1.0/edge-proxy-install.sh' -o "$f"; echo '67ce2f81d008c254b963e8ac6252125053e0d5540ec6c244cd9cb5e055639885  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
 Alternatively, unpack the source archive and run `sudo bash install.sh`. For an existing installation the installer preserves credentials, settings and the monthly ledger and briefly restarts services. New installations use Certbot with a deployment hook. A certificate supplied using `--cert-chain` and `--cert-key` requires a separate renewal job maintained by the operator.

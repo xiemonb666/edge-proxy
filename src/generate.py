@@ -8,6 +8,7 @@ import re
 import secrets
 
 from base import SOURCE, dump
+from privacy import frontend
 from firewall import valid_device
 from profiles import make, native, render, server, share_links
 
@@ -71,6 +72,8 @@ def rendered(cfg, auth, devices=None):
         return json.dumps(native(cfg, auth, tun), ensure_ascii=False, separators=(",", ":"))
 
     front = (SOURCE / "assets/haproxy.cfg.in").read_text(encoding="utf8")
+    if cfg.get("_ech_public"):
+        front = frontend(front)
     site = (SOURCE / "assets/index.html").read_text(encoding="utf8")
     for element in ("style", "script"):
         part = site.split("<" + element + ">", 1)[1].split("</" + element + ">", 1)[0]

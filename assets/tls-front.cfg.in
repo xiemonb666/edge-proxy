@@ -1,0 +1,17 @@
+frontend ingress
+    bind 0.0.0.0:443
+    bind [::]:443 v6only
+    maxconn 1024
+    stick-table type ipv6 size 20k expire 1m store conn_cur,conn_rate(10s)
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { sc0_conn_cur gt 150 } or { sc0_conn_rate gt 240 }
+    default_backend tls_receiver
+
+backend tls_receiver
+    option redispatch
+    option splice-auto
+    server encrypted /run/edge-tls/in.sock check inter 3s fall 2 rise 1
+    server compatible /run/haproxy/edge-v1.sock backup
+
+frontend secure
+    bind /run/haproxy/edge-v1.sock user haproxy group haproxy mode 600 ssl crt /etc/edge-proxy/tls.pem strict-sni alpn h2,http/1.1

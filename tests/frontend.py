@@ -1,6 +1,8 @@
 """Disposable network namespace, disposable certificates. No live credentials."""
 
 import http.client
+import grp
+import os
 import json
 import socket
 import ssl
@@ -15,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import meter
 from generate import credentials, rendered
 import transport
+import privacy
 
 CFG = dict(
     domain="speed.example.org",
@@ -24,7 +27,7 @@ CFG = dict(
     interface="edge0",
     ssh_ports=[22],
     lanes=6,
-    lane_mbps=162,
+    lane_mbps=153,
     client_bytes=800000000000,
     wire_bytes=1800000000000,
     test_bytes=200000000000,
@@ -38,9 +41,28 @@ def run():
     sp.run(["ip", "link", "set", "lo", "up"], check=True)
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
+        os.umask(0o077)
         auth = credentials()
         members = {f"device{i}": credentials() for i in range(12)} if "--multi" in sys.argv else {}
+        use_ech = "--ech" in sys.argv
+        if use_ech:
+            os.chown(d, 0, grp.getgrnam("haproxy").gr_gid)
+            d.chmod(0o2710)
+            secret = privacy.generate_key(CFG["domain"])
+            CFG.update(privacy.context(CFG, secret))
+            (d / "ech.pem").write_bytes(secret)
+            (d / "hostname").write_text(CFG["domain"])
+            (d / "dispatch").write_text(privacy.dispatch(auth,members))
         assets, front, sb = rendered(CFG, auth, members)
+        if use_ech:
+            for val in assets.values():
+                if isinstance(val, str):
+                    assert not any(x in val for x in CFG["_ech_private"][1:-1])
+            assert CFG["_ech_public"] in assets["profile.yaml"]
+            assert CFG["_ech_public"] in assets["lite.yaml"]
+            assert "ECH CONFIGS" in assets["native.json"]
+            front = front.replace("/run/edge-tls/", str(d) + "/").replace("/run/haproxy/edge-meter.sock", str(d) + "/admin.sock")
+            front = front.replace("/run/haproxy/edge-", str(d) + "/edge-")
         for file, data in assets.items():
             (d / file).write_bytes(data if isinstance(data, bytes) else data.encode())
         sp.run(
@@ -84,6 +106,15 @@ def run():
         for fname in ["server.json", "mixed.json", "native.json"]:
             sp.run(["sing-box", "check", "-c", d / fname], check=True)
         sp.run(["haproxy", "-c", "-f", d / "haproxy.cfg"], check=True)
+        tls = None
+        if use_ech:
+            tls = sp.Popen([os.environ.get("EDGE_TLS_BINARY", str(privacy.BIN)), "-listen", d / "in.sock",
+                            "-tls", d])
+            for i in range(100):
+                if (d / "in.sock").is_socket():
+                    break
+                assert tls.poll() is None
+                time.sleep(.01)
         proc = sp.Popen(["haproxy", "-db", "-f", d / "haproxy.cfg"])
         backend = sp.Popen(["sing-box", "run", "-c", d / "server.json"])
         try:
@@ -155,7 +186,9 @@ def run():
                 print("PASS twelve isolated member profiles and five representations per user")
                 transport.prove(CFG, d, members)
         finally:
-            for p in (backend, proc):
+            for p in (backend, proc, tls):
+                if p is None:
+                    continue
                 if p.poll() is None:
                     p.terminate()
                 p.wait(4)

@@ -40,6 +40,36 @@ class Response:
 
 
 class TestSegments(unittest.TestCase):
+    def test_size_policy(self):
+        jobs, length = fetch.sizing(1421488104)
+        self.assertEqual(jobs, 12)
+        self.assertEqual(length, 118457342)
+        self.assertEqual(fetch.sizing(438000000), (6, 73000000))
+        self.assertEqual(fetch.sizing(1421488104, 6, 80), (6, 78971562))
+
+    def test_logical_extent_and_non_sparse_fallback(self):
+        n = 9 * fetch.MIB + 71
+        for windows in (False, True):
+            with tempfile.TemporaryFile() as fp, patch.object(fetch, "windows_sparse", return_value=False):
+                fetch.prepare_file(fp, n, windows)
+                self.assertEqual(fp.seek(0, 2), n)
+                for offset in [0, n // 2, n - 32]:
+                    fp.seek(offset)
+                    self.assertEqual(fp.read(32), bytes(32))
+
+    def test_low_space_fails_before_transfer(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(fetch, "metadata", return_value=(ORIGIN, len(DATA), HASH)),
+            patch.object(fetch.shutil, "disk_usage") as usage,
+            patch.object(fetch, "request") as req,
+        ):
+            usage.return_value.free = 0
+            with self.assertRaisesRegex(OSError, "free space"):
+                fetch.fetch(ORIGIN, PROXY, Path(d) / "model", HASH)
+            req.assert_not_called()
+            self.assertFalse(list(Path(d).iterdir()))
+
     def test_suffix_only(self):
         req = []
         lock = threading.Lock()

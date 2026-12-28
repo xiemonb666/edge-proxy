@@ -12,26 +12,28 @@
        └─ 多连接下载  Download / Parallel
              │
              ├─ UDP 443   Hysteria 2  ─────────┐
-             └─ TCP 443   TLS · HAProxy · AnyTLS ─┤
+             └─ TCP 443   HAProxy · TLS · AnyTLS ─┤
                                                  ▼
                                       sing-box 访问控制与双栈出站
                                                  │
                                             目标站点
 ```
 
-转发主路径使用 Go 编译的 sing-box、C 编写的 HAProxy 和 Linux 网络栈。服务端管理进程不为每个请求执行 Python 规则或向数据库查询去向。网卡计量、客户端共享额度与入站保护由内核 nftables 执行。CLI 仅在打开后读取应用连接和系统计数。
+TCP 443 由 HAProxy 管理入口连接、限速和健康检查。它把 TLS 字节交给本地 Unix 套接字。Go 标准库处理 TLS 与 ECH，根据第一帧和 ALPN 转到三个固定的回环服务。AnyTLS 的最终认证由 sing-box 完成。网页与订阅仍由 HAProxy 响应。UDP 443 独立由 sing-box 处理，支持 HTTP/3 和 Hysteria 2。详见[隐私边界](privacy.md)。
+
+转发主路径使用 Go、C 和 Linux 网络栈。服务端管理进程不为每个请求执行 Python 规则或向数据库查询去向。网卡计量、客户端共享额度与入站保护由内核 nftables 执行。CLI 仅在打开后读取应用连接和系统计数。
 
 目标站点到网关、网关到设备是两段独立的传输。接收缓冲允许上游提前送来一部分数据，下游来不及取走时由流控减速。中继不能直接看到目标 HTTPS 内的 URL 和数据块边界。默认不在服务器保存用户文件或缓存登录态，也不替换目标站点的证书。
 
 ## 选择线路和防止重复判断
 
-完整 Mihomo 配置把普通连接与大文件分开。普通请求先走自动选择组。Hysteria 2 在有 IPv6 和 IPv4 时可比较两条路径，延迟差距在 15 毫秒内保持当前选择。UDP 不通时有 AnyTLS 候选。下载组在已有的独立连接之间轮转，单个 HTTPS 连接不会被强行拆开。IPv4 和 IPv6 可以承担不同连接，它们可能共用同一条物理链路。
+完整 Mihomo 配置把普通连接与大文件分开。普通请求先走自动选择组。它先用双栈 AnyTLS 建立可用路径，并将其与 Hysteria 2 的 IPv4 和 IPv6 路径比较，延迟差距在 15 毫秒内保持当前选择。UDP 不通时有 AnyTLS 候选。下载组在已有的独立连接之间轮转，单个 HTTPS 连接不会被强行拆开。IPv4 和 IPv6 可以承担不同连接，它们可能共用同一条物理链路。
 
-健康检查使用 HTTPS 204，配置间隔为 10 分钟，按需触发。探测只代表健康检查端点。切换主要影响之后建立的连接。网络突然切断时，正在传输的连接仍可能需要应用重试。默认没有把国外请求在失败时一概转为直连。
+健康检查使用 HTTPS 204，间隔为 10 分钟，按需触发，超时为 1350 毫秒。普通 Hysteria 2 和下载通道分别设置 2 秒、1 秒的握手超时。丢包较多或延迟较高时，短超时可能让客户端更常改走 AnyTLS。探测只代表健康检查端点。切换主要影响之后建立的连接。网络突然切断时，正在传输的连接仍可能需要应用重试。默认没有把国外请求在失败时一概转为直连。
 
 **客户端先查已有规则和本地数据。** 局域网、网关地址、国内域名、地理数据、交互与大文件策略各有优先级。少量服务类别用于保持登录一致性或区分下载流量。国内识别同时使用更新的 GeoSite 和 GeoIP，支持未手写的域名和 IPv4、IPv6 地址。已知域名或已有目标 IP 可以直接匹配。未知域名才可能需要为 IP 规则进行 DNS 查询。参见 [Mihomo 的规则匹配与 no-resolve](https://wiki.metacubex.one/config/rules/)。
 
-Mihomo 配置使用 MetaCubeX 数据，更新间隔设为 168 小时。sing-box 原生配置使用 SagerNet 的 geosite-cn 和 geoip-cn，设为 72 小时更新。客户端应用可能覆盖这些设置。透明接管、应用自带的 DNS、地理库准确性和 CDN 调度都会影响识别。境内 IP 无法证明全部站点业务都在境内。登录服务的首页可打开也不能证明 API、账号地区或支付路径可用。
+Mihomo 配置使用 [MetaCubeX 的 MRS 文件](https://github.com/MetaCubeX/meta-rules-dat)，每 168 小时更新。四组 [rule-providers](https://wiki.metacubex.one/config/rule-providers/) 通过双栈 TCP 路径获取。节点域名在客户端内置地址列表，首次启动无需等 UDP 探测或地理库初始化。两个国内 DNS 和局域网 DNS 的[域名策略](https://wiki.metacubex.one/config/dns/)共用这些规则集。sing-box 原生配置使用 SagerNet 的 geosite-cn 和 geoip-cn，设为 72 小时更新。客户端应用可能覆盖这些设置。透明接管、应用自带的 DNS、地理库准确性和 CDN 调度都会影响识别。境内 IP 无法证明全部站点业务都在境内。登录服务的首页可打开也不能证明 API、账号地区或支付路径可用。
 
 Mihomo 的国内 DNS 使用两个直连 DoH 地址。sing-box 原生配置为直连拨号单独指定国内解析器。对国内域名，AliDNS 与 DNSPod 的两条加密查询并发进行，优先使用有效响应。只有两条路径均无可用结果时才向另一个 AliDNS 地址重试。有效 NXDOMAIN 会被保留。并行查询让两个提供商都可能看到这些国内域名，两家都无法访问时仍可能失败。原生配置只对缺少域名的常见 Web 端口识别协议，超时 80 毫秒。已有目标域名的请求直接进入匹配。参见 [sing-box 1.14.12 拨号器说明](https://raw.githubusercontent.com/SagerNet/sing-box/v1.14.12/docs/configuration/shared/dial.md)和 [DNS 规则动作](https://raw.githubusercontent.com/SagerNet/sing-box/v1.14.12/docs/configuration/dns/rule_action.md)。
 
@@ -48,12 +50,12 @@ Mihomo 的国内 DNS 使用两个直连 DoH 地址。sing-box 原生配置为直
 
 这部分需要在实际使用网络的电脑上运行。只导入手机或 Clash 订阅即可使用内置分流、健康检查和回退。后台校准是独立工具，适用于你明确允许直接访问的公开静态域名。测试本身会让目标站点看到直连与代理两个出口。不要为账号、支付、隐私敏感或明确要求代理的站点启用它。
 
-在虚拟环境安装 `requirements.txt`。准备可信的 Mihomo 可执行文件、从本人订阅安全保存的 YAML 及本地 `Country.mmdb`、`geosite.dat`。下方示例采用 POSIX shell，Windows 可合并为一行并替换路径。
+在虚拟环境安装 `requirements.txt`。准备可信的 Mihomo 可执行文件、从本人订阅安全保存的 YAML 。新配置缓存四份规则文件。旧版配置用 `--geo` 指定旧版地理库目录。下方示例采用 POSIX shell，Windows 可合并为一行并替换路径。
 
 ```bash
 python client/smart.py \
   --core /path/to/mihomo --profile /private/profile.yaml \
-  --geo /path/to/geo --network home \
+  --network home \
   --site https://example.org/ --listen 17890
 ```
 
@@ -75,6 +77,11 @@ python client/fetch.py \
 ```
 
 - 普通 HTTPS 站点另传 `--sha256` 和发布者提供的 64 位摘要。Hugging Face 返回有效的 X-Linked-ETag 时可自动采用。独立可信渠道提供的摘要更利于验证来源。
-- 默认 6 路并行、每段上限约 80 MiB，复用连接、均衡分块。正文必须返回匹配的 206 和 Content-Range。末尾慢段只对未收到的部分尝试换连接。总并行数限制为 1–12。
-- 中断后用相同参数重试。已完成的分段记录在目标目录下的 `.edge-progress`，数据写入 `.edge-part`。校验通过才将结果作为最终文件交付。若发布版本改变或校验失败，确认后清理这两个临时文件再下载。
+- 小于 1 GiB 的文件默认 6 个范围请求并行，每段至多 80 MiB。从 1 GiB 开始默认最多 12 个并行请求，每段至多 128 MiB。连接会复用，分段数量按并发数均衡。正文必须返回匹配的 206 和 Content-Range。末尾慢段只对未收到的部分尝试换连接。总并行数限制为 1–12。
+- 中断后用相同参数重试。采用默认值时可读取旧版下载器保留的分块边界。已完成的分段记录在目标目录下的 `.edge-progress`，数据写入 `.edge-part`。校验通过才将结果作为最终文件交付。若发布版本改变或校验失败，确认后清理这两个临时文件再下载。
 - 支持本机 HTTP 及 SOCKS5H 代理。请只使用可信公开来源，不传入登录凭据或私人链接。下载器不会改变浏览器的单流行为。没有重复下载需求时不用启用其他缓存服务。
+
+
+Windows 上，大于等于 8 MiB 的新临时文件会尝试使用 [NTFS 稀疏文件](https://learn.microsoft.com/en-us/windows/win32/fileio/sparse-files)。操作系统按写入分配空间，未写位置读为零，不使用特权写入。文件系统不支持时改用普通文件。下载器在开始前检查可用空间，但无法为后续写入预留空间。完整校验后会尝试清除稀疏标志，再提交最终文件。Linux 和其他类 Unix 系统保留按逻辑长度创建文件的行为。
+
+12 个请求可复用 6 条 Hysteria 2 连接。端口数、节点数、TCP 请求数和真实设备数代表不同概念。源站限制分段并发、移动网络丢包或者带宽较小时，可以显式使用 `--jobs 4 --part-mib 64`。总下载速度与文件和网络条件有关。

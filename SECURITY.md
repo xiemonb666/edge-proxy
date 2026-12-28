@@ -11,7 +11,7 @@
 把订阅 URL 视同密码。持有人能读到对应的两种协议凭据。面板只有按 L 并选择格式后才会显示。避免把面板录屏、私有安装地址、访问日志、命令历史或实际 YAML 上传到公开仓库。退出时终端会恢复原屏幕，终端录制程序仍可能留存显示过的内容。
 
 - 朋友或新设备使用独立别名。单个链接丢失时用 `sudo proxyctl device revoke 名称`，再单独签发。撤销会重启两种协议以清除旧会话。
-- 主订阅外泄时使用 `sudo proxyctl rotate`。输入 ROTATE 后，主账号、所有设备的密码与订阅链接都会更换，已开启的安装包地址也会轮换。需要给所有设备重新导入。
+- 主订阅外泄时使用 `sudo proxyctl rotate`。输入 ROTATE 后，主账号、所有设备的密码与订阅链接、ECH 密钥都会更换，已开启的安装包地址也会轮换。需要给所有设备重新导入。
 - 仅分发地址泄露时，用 `sudo proxyctl installer rotate`，或直接关闭分发。该地址只提供源码安装包，不能控制服务器。安装器会以管理员权限运行，接收方应核实命令来源、域名和外层校验值。
 - 不要把 `/etc/edge-proxy`、`/etc/edge-proxy-tls`、`/etc/sing-box`、`/etc/haproxy`、`/var/lib/edge-meter`、SSH 密钥或 ACME 目录当作开源项目复制。这些目录里可能有令牌、私钥、使用统计和账户材料。恢复快照相当于恢复当时的凭据和计量状态。
 
@@ -23,13 +23,17 @@
 | TCP 80 | 使用独立 ACME 验证时临时监听。不要另行部署与验证冲突的服务 |
 | TCP 443 | TLS、网页、令牌订阅、可选安装包与 AnyTLS |
 | UDP 443 | Hysteria 2 与 HTTP/3 网页 |
-| 127.0.0.1 的 16080–16082 | 认证后的 AnyTLS 和网页后端 |
+| 127.0.0.1 的 16080–16082 | AnyTLS 身份校验与网页后端 |
 | 127.0.0.1 的 16083 | 本机统计 API，独立随机口令，防火墙拦截非 root 本机访问 |
+| `/run/edge-tls/in.sock` | 仅 HAProxy 可访问的本地 TLS 服务入口，独立沙箱，只能连接本机回环地址 |
+| `/run/haproxy/edge-v1.sock` | 常规 TLS 兼容回退，不支持 ECH |
 | `/run/haproxy/edge-meter.sock` | root 可用的本机 Unix 套接字，写入用量响应头 |
 
 服务端不安装用户设备的根证书，不解密目标站点的 TLS，不保存网页内容。转发程序在处理连接时会接触目的地址等元数据。管理面板只取身份与协议汇总，不输出目标列表。系统日志、云厂商和终端外部的记录不在本程序控制范围内。
 
 域名、IP、握手特征、包长与时序可能被观察。网页回落与凭据认证不保证不可识别。防火墙对新连接、内网目的地及云元数据地址进行限制。单机无法阻止到达云网络前就已占满链路的攻击。不要在域名根路径公开订阅令牌或管理入口。
+
+TLS 进程使用 systemd 的动态身份。证书、ECH 私钥和 AnyTLS 身份摘要在服务端限制读取。身份摘要也属于机密。普通网站访问不需要安装客户端软件。TLS 进程出现故障时，常规 TLS 客户端仍可使用兼容入口，强制 ECH 的 TCP 客户端可能拒绝连接。先检查 `sudo systemctl status edge-tls` 和 `sudo proxyctl check`，不要关闭客户端的证书验证。
 
 ## 流量保护如何计算
 
@@ -48,13 +52,13 @@ sudo proxyctl status
 sudo proxyctl certificate
 sudo proxyctl traffic
 sudo proxyctl perf
-sudo systemctl is-active edge-meter sing-box haproxy vnstat
-sudo journalctl -u edge-meter -u haproxy -u sing-box --since "20 minutes ago" --no-pager
+sudo systemctl is-active edge-meter sing-box edge-tls haproxy vnstat
+sudo journalctl -u edge-meter -u edge-tls -u haproxy -u sing-box --since "20 minutes ago" --no-pager
 ```
 
 1. **无法连接。** 先确认月度额度、域名解析、证书时间和云防火墙。客户端保持证书校验开启。仅 UDP 不通时查看 AnyTLS 备用线路。看到 403、412、429 或登录挑战时，要区分站点限制和链路故障。
 2. **续期失败。** 检查 A 和 AAAA 是否指向当前实例，公网 TCP 80 是否允许验证，是否有其他进程占用。新安装使用 `systemctl status certbot.timer` 查看定时器。可用 `sudo certbot renew --dry-run` 对使用 Certbot 的主机做演练。面板的 U 触发原工具的到期检查，F 对应 `sudo proxyctl cert`，会核对证书链、域名、有效期和公私钥后加载。参见 [Certbot 续期说明](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)。
-3. **计量进程异常。** 先停止两种协议，保存当前账本和规则并检查时间同步。如果 `ledger.json` 损坏，保留现场，从可信的近期备份和云侧余量核对恢复，勿自动从零开始。恢复后运行 `sudo systemctl start edge-meter sing-box haproxy` 和 `sudo proxyctl check`。禁止对主机执行全局清表操作。
+3. **计量进程异常。** 先停止两种协议，保存当前账本和规则并检查时间同步。如果 `ledger.json` 损坏，保留现场，从可信的近期备份和云侧余量核对恢复，勿自动从零开始。恢复后运行 `sudo systemctl start edge-meter sing-box edge-tls haproxy` 和 `sudo proxyctl check`。禁止对主机执行全局清表操作。
 4. **更新失败。** 部署程序尽量恢复前一版配置和部分运行参数。软件包、队列或云端规则未必能整体回滚。可在保留计量账本和密钥的前提下重新运行前一版本的安装器。若需要退出服务，先用云防火墙关闭 443，保留 SSH，再停用服务并通过安装前的快照恢复原主机。恢复后核对同月流量和失效凭据。
 5. **只想更新展示。** 将订阅客户端刷新一次即可读到新用量。面板读取实时统计。日志、截图和反馈应删除个人标识、命令中的下载令牌及路径中的私有 URL 后再提供。
 

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import meter
 import release
 import certificates
+import privacy
 from base import CONFIG, CREDS, ETC, dump, load, put
 from generate import credentials, device_id, rendered, validate
 
@@ -23,7 +24,7 @@ TLS = Path("/etc/edge-proxy-tls")
 DEVICES = ETC / "devices.json"
 SB = Path("/etc/sing-box/config.json")
 HA = Path("/etc/haproxy/haproxy.cfg")
-PROXY_UNITS = ("sing-box", "haproxy")
+PROXY_UNITS = ("sing-box", "edge-tls", "haproxy")
 
 
 def cmd(*args):
@@ -35,6 +36,7 @@ def cmd(*args):
 
 
 def check():
+    cmd(privacy.BIN, "-check")
     cmd("runuser", "-u", "sing-box", "--", "sing-box", "check", "-c", SB)
     cmd("haproxy", "-c", "-q", "-f", HA)
     for name in ("native.json", "mixed.json"):
@@ -106,8 +108,16 @@ def apply(cfg, new=False, start=True, members=None, hard=False, distribution=Non
         members = devices()
     if new:
         members = {name: credentials() for name in members}
-    assets, front, sb = rendered(cfg, auth, members)
+    if privacy.KEY.exists() and not new:
+        key = privacy.KEY.read_bytes()
+    else:
+        key = privacy.generate_key(cfg["domain"])
+    secured = privacy.context(cfg, key)
+    assets, front, sb = rendered(secured, auth, members)
     updates = {ETC / file: data for file, data in assets.items()}
+    updates[privacy.KEY] = key
+    updates[privacy.HOST] = cfg["domain"] + "\n"
+    updates[privacy.DISPATCH] = privacy.dispatch(auth, members)
     if distribution is None:
         distribution = load(release.DIST) if release.DIST.is_file() else {}
     if distribution:
@@ -309,6 +319,14 @@ def main():
             status(cfg, action == "perf")
         elif action == "check":
             check()
+            if not Path("/run/edge-tls/in.sock").is_socket():
+                raise RuntimeError("TLS listener not available")
+            cfg_ech = privacy.context(cfg, privacy.KEY.read_bytes())
+            for name in ("profile.yaml", "lite.yaml"):
+                if cfg_ech["_ech_public"] not in (ETC / name).read_text(encoding="utf-8"):
+                    raise RuntimeError("Inconsistent client ECH parameters")
+            if privacy.DISPATCH.read_text().splitlines() != privacy.dispatch(load(CREDS), devices()).splitlines():
+                raise RuntimeError("Inconsistent AnyTLS identity list")
             snap = meter.counters()
             state = load(meter.LEDGER)
             for k in meter.KEYS:

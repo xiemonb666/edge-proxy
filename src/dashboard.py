@@ -344,6 +344,8 @@ def network_page(s, h, w):
                     amount(ram.get("sing-box")),
                     "   HAProxy ",
                     amount(ram.get("haproxy")),
+                    "   TLS ",
+                    amount(ram.get("edge-tls")),
                     "   计量 ",
                     amount(ram.get("edge-meter")),
                 ),
@@ -414,7 +416,7 @@ def maintenance(cfg, s):
                 line(("G ", BRIGHT), "更换安装地址   ", ("L ", BRIGHT), "查看主订阅"),
             ],
         ),
-        line(("管理仅通过 SSH。分享设备时请为对方生成独立身份。", MUTED)),
+        line(("TLS 1.3 + ECH 适用于兼容客户端。外部仍可见公网域名与流量规模。", MUTED)),
     ]
 
 

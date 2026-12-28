@@ -1,0 +1,48 @@
+[Unit]
+Description=Local TLS and ECH termination for Edge Proxy
+After=local-fs.target
+Before=haproxy.service
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=edge-tls
+Group=haproxy
+SupplementaryGroups=sing-box
+UMask=0007
+RuntimeDirectory=edge-tls
+RuntimeDirectoryMode=0750
+ExecStartPre=/usr/local/lib/edge-proxy/edge-tls -check
+ExecStart=/usr/local/lib/edge-proxy/edge-tls
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=8192
+LimitCORE=0
+Environment=GOMAXPROCS=1 GOMEMLIMIT=96MiB GOGC=200
+MemoryMax=192M
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/etc/sing-box -/etc/edge-proxy -/var/lib/edge-meter -/var/lib/sing-box -/etc/haproxy
+
+[Install]
+WantedBy=multi-user.target

@@ -5,6 +5,7 @@ import contextlib
 import http.client
 import http.server
 import json
+import statistics
 import os
 import socket
 import subprocess as sp
@@ -36,10 +37,12 @@ class Origin(http.server.ThreadingHTTPServer):
 
 class Response(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        chunks = 128 if self.path == "/bulk" else 1
         self.send_response(200)
-        self.send_header("Content-Length", str(len(DATA)))
+        self.send_header("Content-Length", str(len(DATA) * chunks))
         self.end_headers()
-        self.wfile.write(DATA)
+        for i in range(chunks):
+            self.wfile.write(DATA)
 
     def log_message(self, *args):
         pass
@@ -101,15 +104,20 @@ def prove(cfg, directory, members):
         else:
             raise RuntimeError("Test client did not start")
 
-        def get(i, start=None):
+        def get(i, start=None, bulk=False):
             if start is not None:
                 start.wait(timeout=12)
             c = http.client.HTTPConnection("127.0.0.1", 49195 + i, timeout=6)
             try:
                 c.set_tunnel("127.0.0.1", PORT)
-                c.request("GET", "/")
+                c.request("GET", "/bulk" if bulk else "/")
                 response = c.getresponse()
-                return response.status == 200 and response.read() == DATA
+                if response.status!=200:
+                    return False
+                for _ in range(128 if bulk else 1):
+                    if response.read(len(DATA)) != DATA:
+                        return False
+                return not response.read(1)
             except (OSError, http.client.HTTPException):
                 return False
             finally:
@@ -117,6 +125,27 @@ def prove(cfg, directory, members):
 
         with cf.ThreadPoolExecutor(60) as pool:
             assert all(list(pool.map(get, range(12)))), "One or more transports failed"
+            if os.getenv("EDGE_LOOPBACK_BENCH")=="yes":
+                def errors():
+                    vals=[l.split()[1:] for l in Path("/proc/net/snmp").read_text().splitlines() if l.startswith("Udp:")]
+                    udp=dict(zip(*vals))
+                    return int(udp["InErrors"])+sum(int(l.split()[1]) for l in Path("/proc/net/snmp6").read_text().splitlines() if l.startswith("Udp6InErrors "))
+                for kind,indices in [("HY2",range(0,12,2)),("AnyTLS",range(1,12,2))]:
+                    begin=errors()
+                    times=[]
+                    for i in range(30):
+                        now=time.perf_counter()
+                        assert get(indices[i%6])
+                        times.append((time.perf_counter()-now)*1000)
+                    rates=[]
+                    for _ in range(3):
+                        go=threading.Barrier(6)
+                        start=time.perf_counter()
+                        batch=[pool.submit(get,i,go,True) for i in indices]
+                        assert all(job.result(timeout=20) for job in batch)
+                        rates.append(round(24*1048576*8/(time.perf_counter()-start)/1e6,2))
+                    print("BENCH",json.dumps(dict(transport=kind,ech=bool(cfg.get("_ech_public")),rates=rates,
+                            median_ms=round(statistics.median(times),3),p95_ms=round(sorted(times)[28],3),udp_errors=errors()-begin)))
             with contextlib.ExitStack() as stack:
                 held = []
                 for i in range(12):
