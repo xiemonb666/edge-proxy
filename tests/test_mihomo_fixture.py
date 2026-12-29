@@ -6,6 +6,7 @@ import socket
 import sys
 import unittest
 from contextlib import contextmanager
+from itertools import product
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -17,28 +18,46 @@ class FixtureTests(unittest.TestCase):
     def test_fallback_graph_is_offline_and_fails_closed(self):
         ports = [5501, 5502, 5503]
         with patch.object(mihomo, "mixed_port", return_value=5510):
-            for dual in (True, False):
-                for lite in (True, False):
-                    tcp = "AnyTLS · IPv6 优先" if dual else "AnyTLS · Dual"
-                    cfg = mihomo.fallback_profile(dual, lite, tcp, ports)
+            for dual, tcp in product((True, False), ("Standby 1", "Standby 2")):
+                for lite, parallel in ((True, False), (False, False), (False, True)):
+                    cfg = mihomo.fallback_profile(dual, lite, tcp, ports, parallel=parallel)
                     self.assertEqual(cfg["bind-address"], "127.0.0.1")
                     self.assertFalse(cfg["allow-lan"] or cfg["tun"]["enable"] or cfg["dns"]["enable"])
                     self.assertEqual(cfg["rules"][-1], "MATCH,REJECT")
                     self.assertEqual(len(cfg["rules"]), 4)
-                    for port, line in zip(ports, cfg["rules"][:-1], strict=True):
-                        self.assertIn(f"((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{port}))", line)
+                    targets = ("Lab", "Download", "Adaptive transfer")
+                    for port, line, name in zip(ports, cfg["rules"][:-1], targets, strict=True):
+                        self.assertEqual(line, f"AND,((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{port})),{name}")
                     nodes = list(cfg["proxies"])
+                    groups = {g["name"]: g for g in cfg["proxy-groups"]}
+                    if lite:
+                        self.assertNotIn("Transfer mode", groups)
+                    else:
+                        self.assertEqual(groups["Transfer mode"]["proxies"][0],
+                                         "Parallel" if parallel else "On demand")
+                    checks = list(groups.values())
                     for provider in cfg["proxy-providers"].values():
                         nodes.extend(provider["payload"])
+                        checks.append(provider["health-check"])
                     self.assertEqual([n["name"] for n in nodes if n["type"] != "reject"], [tcp])
+                    self.assertIn({"name": tcp, "type": "direct"}, cfg["proxy-providers"]["Standby"]["payload"])
                     self.assertTrue(all(set(n) == {"name", "type"} for n in nodes))
-                    for group in cfg["proxy-groups"]:
-                        if "url" in group:
-                            self.assertEqual(group["url"], "http://127.0.0.1:5501/health")
+                    self.assertEqual([c["url"] for c in checks if "url" in c],
+                                     ["http://127.0.0.1:5501/health"] * 4)
             with self.assertRaises(ValueError):
                 mihomo.fallback_profile(False, True, "AnyTLS · IPv6 优先", ports)
             with self.assertRaises(ValueError):
-                mihomo.fallback_profile(True, True, "AnyTLS · IPv4", [1, 2, 2])
+                mihomo.fallback_profile(True, False, "AnyTLS · IPv4", ports)
+            with self.assertRaises(ValueError):
+                mihomo.fallback_profile(True, True, "Standby 1", [1, 2, 2])
+            with self.assertRaises(ValueError):
+                mihomo.fallback_profile(True, True, "Standby 1", ports, parallel=True)
+
+    def test_compilation_checks_use_only_loopback_urls(self):
+        for dual, lite, private in product((False, True), repeat=3):
+            cfg = mihomo.lab_profile(dual, lite, private)
+            checks = [*cfg["proxy-groups"], *(p["health-check"] for p in cfg["proxy-providers"].values())]
+            self.assertEqual([c["url"] for c in checks if "url" in c], ["https://127.0.0.1:1/generate_204"] * 4)
 
     def test_mixed_port_retries_both_protocols_and_releases_sockets(self):
         active = set()

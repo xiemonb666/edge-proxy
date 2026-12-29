@@ -1,6 +1,6 @@
 # Edge Proxy
 
-[简体中文](README.md) · [Release v1.3.1](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.3.1) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
+[简体中文](README.md) · [Release v1.3.2](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.3.2) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
 
 A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. It serves Hysteria 2 over UDP and AnyTLS over TCP on port 443. The console runs over SSH. Each device can receive its own revocable subscription and both transports share a monthly data budget.
 
@@ -11,9 +11,15 @@ A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. I
 
 Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public service name. It remains visible along with the IP, packet lengths and timing. Plain URI lists and older profiles do not carry these ECH settings. Refresh an existing subscription after upgrading.
 
+## Changes in v1.3.2
+
+- Refresh the existing Mihomo subscription after upgrading. Keep `Download → Adaptive transfer`. In the full profile, set `Transfer mode` to `On demand` for the default adaptive pool. If you previously selected `Fast transfer`, choose `Parallel` in `Transfer mode` to use the configured per-lane rate again. Check the selection after refreshing. Lite has one adaptive pool and no mode selector. Native sing-box profiles retain `Fast transfer`.
+- Browsing and downloads check their own primary paths and share the two TCP backup checks through `Standby`. At startup the download check uses only the selected pool. A check can open a new session as the pool rotates through its lanes.
+- Active fallback groups retain the 12-second check interval. Recovery may take longer and interrupted requests may need a retry. Lazy checks can skip idle periods. Existing QUIC sessions may still send keepalives. The gateway address, packet sizes and timing remain observable.
+
 ## Changes in v1.3.1
 
-- Refresh the original subscription to get independent TCP backups for active browsing and download groups. Dual-stack gateways use an IPv6-preferred connection followed by a literal IPv4 endpoint. The normal latency selector keeps its dual-stack connection.
+- This release introduced separate TCP backup checks for active browsing and download groups. Dual-stack gateways use an IPv6-preferred connection followed by a literal IPv4 endpoint. The normal latency selector keeps its dual-stack connection.
 - Active fallback groups check every 12 seconds when used. The full latency ranking runs on a 90-second interval. Idle checks can be skipped. Detection takes time and interrupted requests can still need a retry. [Failover tests](docs/validation.md#v131-故障回退) include a loopback test with synthetic transports.
 - The SSH network panel shows recent ENA counter changes next to cumulative totals when the driver has comparable samples.
 
@@ -36,10 +42,10 @@ Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public s
 
 The installer builds the standard-library TLS service using a SHA-256 checked Go 1.27.5 toolchain in a temporary directory. Use a dedicated Ubuntu Server 24.04 machine with systemd and a domain pointing directly to its public IPv4 address. An optional AAAA record must lead to a working IPv6 address on the same server. Retain SSH and console recovery access. Allow TCP 80 for HTTP-01 renewal, TCP 443 and UDP 443 in the cloud firewall. The installer changes local firewall rules and network settings. Take a snapshot before installation. Existing public services may become inaccessible.
 
-The command below downloads the v1.3.1 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
+The command below downloads the v1.3.2 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.1/edge-proxy-install.sh' -o "$f"; echo 'ae52f14c1c4fea32b12b3782c7481d42b18736bb51056f2a3e6f2c8d3cfc83a9  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.2/edge-proxy-install.sh' -o "$f"; echo '9aade869729704255c567f500c848f6e07c4dd117bc3cd97a31455e1779ee7ae  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
 Alternatively, unpack the source archive and run `sudo bash install.sh`. For an existing installation the installer preserves credentials, settings and the monthly ledger and briefly restarts services. New installations use Certbot with a deployment hook. A certificate supplied using `--cert-chain` and `--cert-key` requires a separate renewal job maintained by the operator.

@@ -94,7 +94,7 @@ BULK = [
 ]
 
 
-def make(settings, lite=False, *, private=False):
+def make(settings, lite=False, *, private=False, _legacy=False):
     ip4, ip6, domain = settings["ipv4"], settings.get("ipv6", ""), settings["domain"]
     lanes = 2 if lite else int(settings["lanes"])
     down = 0 if lite else int(settings["lane_mbps"])
@@ -209,9 +209,8 @@ def make(settings, lite=False, *, private=False):
     gentle = "DL · Gentle 3 Mbps"
     entry = {**profile["proxies"][1], "name": adaptive, "server": domain, "ip-version": "dual"}
     profile["proxies"].extend([entry, {**entry, "name": gentle, "down": "3 Mbps"}])
-    # A pool of independent sessions to ONE endpoint. Only the enclosing
-    # fallback group checks a representative lane. Reusing the dual-stack
-    # template avoids a family preference penalty on the download path.
+    # A pool of independent sessions to one endpoint. A fallback probe
+    # advances round-robin in the selected pool, one lane per check.
     payload = [
         {**entry, "name": f"DL{i + 1} · Hysteria 2 · Dual", **({"down": f"{down} Mbps"} if down else {})}
         for i in range(lanes)
@@ -238,21 +237,32 @@ def make(settings, lite=False, *, private=False):
         "max-failed-times": 2,
         "lazy": True,
     }
-    # Each probe writes the result for its node and URL. A slow failed
-    # dial in one family can overwrite a successful Dual probe. Give
-    # fallback its own IPv6-preferred TCP session alongside literal IPv4.
-    # Keep Dual in the normal ranking and on IPv4-only gateways.
+    # Keep standby sessions separate from the ordinary latency ranking.
+    # The two fallback groups share one check of each TCP backup.
     backup = a6 if ip6 else "AnyTLS · Dual"
-    grp.append({"name": "Gateway", "type": "select", "proxies": ["Auto"] + browse})
-    grp.append(
-        {
-            "name": "Auto",
-            "type": "fallback",
-            # IPv6-only networks cannot use the literal IPv4 backup.
-            "proxies": ["Low latency", backup, a4],
-            **test,
+    if not _legacy:
+        nodes = {n["name"]: n for n in profile["proxies"]}
+        fields = ("url", "expected-status", "interval", "timeout", "lazy")
+        profile["proxy-providers"]["Standby"] = {
+            "type": "inline",
+            "health-check": {"enable": True, **{k: test[k] for k in fields}},
+            "payload": [
+                {**nodes[backup], "name": "Standby 1"},
+                {**nodes[a4], "name": "Standby 2"},
+            ],
         }
-    )
+
+    def fallback(name, primary):
+        group = {"name": name, "type": "fallback", "proxies": [primary], **test}
+        if _legacy:
+            # Reconstruct the exact v1.3.1 template for cached profile checks.
+            group["proxies"].extend([backup, a4])
+        else:
+            group["use"] = ["Standby"]
+        return group
+
+    grp.append({"name": "Gateway", "type": "select", "proxies": ["Auto"] + browse})
+    grp.append(fallback("Auto", "Low latency"))
     grp.append(
         {
             "name": "Low latency",
@@ -263,29 +273,17 @@ def make(settings, lite=False, *, private=False):
             "interval": 90,
         }
     )
-    grp.append(
-        {
-            "name": "Download",
-            "type": "select",
-            "proxies": ["Adaptive transfer", "Fast transfer", adaptive, gentle, "AnyTLS · Dual"],
-        }
-    )
-    grp.append(
-        {
-            "name": "Adaptive transfer",
-            "type": "fallback",
-            "proxies": [auto, backup, a4],
-            **test,
-        }
-    )
-    grp.append(
-        {
-            "name": "Fast transfer",
-            "type": "fallback",
-            "proxies": ["Parallel", backup, a4],
-            **test,
-        }
-    )
+    downloads = ["Adaptive transfer", adaptive, gentle, "AnyTLS · Dual"]
+    if _legacy:
+        downloads.insert(1, "Fast transfer")
+    grp.append({"name": "Download", "type": "select", "proxies": downloads})
+    # Lazy groups still probe once at startup. Place the pool selector
+    # inside one fallback so startup leaves the unselected pool alone.
+    grp.append(fallback("Adaptive transfer", auto if lite or _legacy else "Transfer mode"))
+    if _legacy:
+        grp.append(fallback("Fast transfer", "Parallel"))
+    elif not lite:
+        grp.append({"name": "Transfer mode", "type": "select", "proxies": [auto, "Parallel"]})
     grp.append(
         {
             "name": "Parallel",

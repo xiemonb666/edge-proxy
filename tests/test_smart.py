@@ -59,11 +59,79 @@ class PoolTest(unittest.TestCase):
                 lane["password"] = "other"
                 self.assertEqual(source, before)
 
+    def test_standby_and_legacy_routes_cannot_be_mixed(self):
+        for lite in (True, False):
+            for ipv6 in ("", self.settings["ipv6"]):
+                settings = {**self.settings, "label": "Home_2", "ipv6": ipv6}
+                current = make(settings, lite=lite)
+                previous = make(settings, lite=lite, _legacy=True)
+                self.assertNotIn("Standby", previous["proxy-providers"])
+                self.assertIn("Standby", current["proxy-providers"])
+                for src, other in ((current, previous), (previous, current)):
+                    with self.subTest(lite=lite, ipv6=bool(ipv6), old=src is previous):
+                        bad = {**src, "proxy-groups": other["proxy-groups"]}
+                        with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                            self.plan(bad)
+                        bad = copy.deepcopy(src)
+                        other_auto = next(g for g in other["proxy-groups"] if g["name"] == "Auto")
+                        bad["proxy-groups"][1] = other_auto
+                        with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                            self.plan(bad)
+
+    def test_standby_check_and_tcp_targets_are_verified(self):
+        for part, overrides in (
+            ("health-check", (
+                {"url": "https://other.example.org/"}, {"enable": 1}, {"lazy": False},
+                {"interval": 12.0}, {"timeout": 9000}, {"expected-status": "204"}, {"extra": 1},
+            )),
+            ("node", (
+                {"server": "other.example.org"}, {"sni": "other.example.org"},
+                {"password": "other"}, {"dialer-proxy": "DIRECT"}, {"skip-cert-verify": True},
+                {"type": "direct"}, {"ip-version": "ipv4-prefer"},
+            )),
+            ("provider", (
+                {"type": "http"}, {"url": "https://other.example.org/"}, {"payload": []},
+                {"override": {"skip-cert-verify": True}},
+            )),
+        ):
+            for override in overrides:
+                with self.subTest(part=part, override=override):
+                    source = make(self.settings)
+                    pool = source["proxy-providers"]["Standby"]
+                    target = {"provider": pool, "node": pool["payload"][0],
+                              "health-check": pool["health-check"]}[part]
+                    target.update(override)
+                    with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                        self.plan(source)
+        source = make(self.settings)
+        source["proxy-providers"]["Standby"]["payload"].reverse()
+        with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+            self.plan(source)
+
+    def test_standby_consumers_and_transfer_mode_are_verified(self):
+        for name, override in (
+            ("Auto", {"use": ["AutoPool"]}),
+            ("Adaptive transfer", {"proxies": ["Parallel"]}),
+            ("Adaptive transfer", {"use": ["Standby", "DLPool"]}),
+            ("Adaptive transfer", {"url": "https://other.example.org/"}),
+            ("Transfer mode", {"proxies": ["Parallel", "On demand"]}),
+            ("Transfer mode", {"interval": 12}),
+        ):
+            with self.subTest(name=name, override=override):
+                source = make(self.settings)
+                next(g for g in source["proxy-groups"] if g["name"] == name).update(override)
+                with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                    self.plan(source)
+
     def test_inline_schedule_must_match_one_complete_version(self):
         for lite in (True, False):
             for v6 in ("", self.settings["ipv6"]):
-                raw = render(make({**self.settings, "ipv6": v6}, lite=lite))
+                raw = render(make({**self.settings, "ipv6": v6}, lite=lite, _legacy=True))
                 old = smart.yaml.safe_load(raw.replace("@HY@", "H" * 43).replace("@AT@", "A" * 43))
+                planned = self.plan(old)
+                self.assertEqual(planned["proxy-groups"][:-1], old["proxy-groups"])
+                self.assertEqual(planned["proxy-providers"], old["proxy-providers"])
+                self.assertEqual(planned["proxies"], old["proxies"])
                 hybrid = copy.deepcopy(old)
                 next(g for g in hybrid["proxy-groups"] if g["name"] == "Auto")["interval"] = 300
                 with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
@@ -101,7 +169,7 @@ class PoolTest(unittest.TestCase):
                         self.plan(bad)
 
     def test_legacy_explicit_lanes(self):
-        source = make(self.settings)
+        source = make(self.settings, _legacy=True)
         source["proxy-groups"] = [g for g in source["proxy-groups"] if g["name"] != "On demand"]
         next(g for g in source["proxy-groups"] if g["name"] == "Adaptive transfer")["proxies"][0] = "DL · Adaptive"
         lanes = source.pop("proxy-providers")["DLPool"]["payload"]

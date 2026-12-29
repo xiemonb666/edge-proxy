@@ -65,7 +65,7 @@ def credentials(entries):
             raise Notice('同一协议出现多组身份。已停止。')
         servers.add(node['server'])
         ech.add(opts['config'])
-    if not {GATEWAY, IPV4} <= servers or len(ech) != 1 or len(passwords) != 2:
+    if not {GATEWAY, IPV4} <= servers or len(ech) != 1 or len(set(passwords.values())) != 2:
         raise Notice('节点地址、协议或 ECH 参数不一致。请更新订阅。')
     public = ech.pop()
     try:
@@ -100,10 +100,11 @@ def profile():
 
 def rebuild(raw, fmt):
     from profiles import make
-    from smart import _inline_routes
+    from smart import _inline_routes, _matches
 
     expected = {GATEWAY: [IPV4, IPV6] if IPV6 else IPV4}
-    if (not isinstance(raw, dict) or raw.get('mode') != 'rule' or raw.get('hosts') != expected
+    if (fmt not in ('clash', 'lite', 'private', 'private-lite')
+            or not isinstance(raw, dict) or raw.get('mode') != 'rule' or raw.get('hosts') != expected
             or not isinstance(raw.get('dns'), dict) or raw['dns'].get('use-hosts', True) is not True
             or not isinstance(raw.get('rule-providers'), dict) or not raw['rule-providers']):
         raise Notice('网关地址或分流设置不匹配，请更新订阅。')
@@ -113,26 +114,40 @@ def rebuild(raw, fmt):
         if (not isinstance(gateway, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,26}', gateway)
                 or gateway.upper() in ('DIRECT', 'REJECT', 'PASS', 'GLOBAL')):
             raise ValueError
-        # Verify the complete node and provider structure against this release.
+        # Accept a complete current or cached template, never a mix of both.
         trusted = _inline_routes(raw, gateway)
         pools = trusted['proxy-providers']
         lanes = pools['DLPool']['payload']
         if lite != ('AutoPool' not in pools):
             raise ValueError
         rate = int(lanes[0].get('down', '0 Mbps').split()[0])
-        entries = trusted['proxies'] + [n for pool in pools.values() for n in pool['payload']]
+        entries = trusted['proxies'] + pool_nodes(pools)
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-        raise Notice('仅支持同版本生成的内置下载池订阅，请更新订阅。') from None
+        raise Notice('订阅版本与内置下载池不匹配，请更新订阅。') from None
     passwords, public = credentials(entries)
     cfg = make(dict(label=gateway, domain=GATEWAY, ipv4=IPV4, ipv6=IPV6,
                     lanes=len(lanes), lane_mbps=rate, _ech_public=public),
                lite=lite, private=fmt in ('private', 'private-lite'))
-    for node in cfg['proxies']:
+    # DNS mode is independent of the number of lanes. Never silently rebuild
+    # a private subscription with the standard DNS policy, or vice versa.
+    fields = ('nameserver', 'fallback', 'fallback-filter', 'fallback-lazy-query')
+    if any((key in raw['dns']) != (key in cfg['dns'])
+           or not _matches(raw['dns'].get(key), cfg['dns'].get(key)) for key in fields):
+        raise Notice('订阅地址与 DNS 模式不匹配，请更新订阅。')
+    for node in cfg['proxies'] + pool_nodes(cfg['proxy-providers']):
         node['password'] = passwords[node['type']]
-    for pool in cfg['proxy-providers'].values():
-        for node in pool['payload']:
-            node['password'] = passwords[node['type']]
     return cfg
+
+
+def pool_nodes(pools):
+    kinds = {'DLPool': 'hysteria2', 'AutoPool': 'hysteria2', 'Standby': 'anytls'}
+    entries = []
+    for name, pool in pools.items():
+        for node in pool['payload']:
+            if node['type'] != kinds[name]:
+                raise Notice('订阅节点池与协议不匹配。')
+            entries.append(node)
+    return entries
 
 
 def seed(cfg):

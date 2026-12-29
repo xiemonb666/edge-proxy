@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client"))
 from profiles import make, render
@@ -222,27 +223,41 @@ def running(command, opts, cfg):
             proc.stdin.close()
 
 
-def fallback_profile(dual, lite, healthy, ports):
+def fallback_profile(dual, lite, healthy, ports, *, parallel=False):
     """Keep the real selection graph. Only one TCP candidate can reach loopback."""
     original = lab_profile(dual, lite)
-    if healthy not in {n["name"] for n in original["proxies"] if n["type"] == "anytls"}:
-        raise ValueError("Expected a generated TCP node")
-    targets = ("Lab", "Download", "Fast transfer")
+    providers = original["proxy-providers"]
+    standby = providers["Standby"]
+    if healthy not in {n["name"] for n in standby["payload"] if n["type"] == "anytls"}:
+        raise ValueError("Expected a generated TCP standby")
+    if parallel:
+        if lite:
+            raise ValueError("The lite profile has no mode selector")
+        selector = next(g for g in original["proxy-groups"] if g["name"] == "Transfer mode")
+        if selector["proxies"] != ["On demand", "Parallel"]:
+            raise ValueError("Unexpected transfer mode choices")
+        selector["proxies"].reverse()
+    targets = ("Lab", "Download", "Adaptive transfer")
     if len(set(ports)) != 3 or len(ports) != 3 or not all(0 < p < 65536 for p in ports):
         raise ValueError("Expected three distinct test ports")
     url = f"http://127.0.0.1:{ports[0]}/health"
     for group in original["proxy-groups"]:
         if "url" in group:
             group["url"] = url
-    for provider in original["proxy-providers"].values():
-        provider["payload"] = [{"name": n["name"], "type": "reject"} for n in provider["payload"]]
+    for provider in providers.values():
+        check = provider["health-check"]
+        if "url" in check:
+            check["url"] = url
+        provider["payload"] = [
+            {"name": n["name"], "type": "direct" if provider is standby and n["name"] == healthy else "reject"}
+            for n in provider["payload"]
+        ]
     return {
         "mixed-port": mixed_port(), "mode": "rule", "bind-address": "127.0.0.1",
         "allow-lan": False, "geo-auto-update": False, "tun": {"enable": False},
         "dns": {"enable": False}, "find-process-mode": "off",
-        "proxies": [{"name": n["name"], "type": "direct" if n["name"] == healthy else "reject"}
-                    for n in original["proxies"]],
-        "proxy-groups": original["proxy-groups"], "proxy-providers": original["proxy-providers"],
+        "proxies": [{"name": n["name"], "type": "reject"} for n in original["proxies"]],
+        "proxy-groups": original["proxy-groups"], "proxy-providers": providers,
         "rules": [
             f"AND,((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{port})),{name}"
             for port, name in zip(ports, targets, strict=True)
@@ -254,12 +269,15 @@ def exercise_fallback(start):
     # Network access is limited to three local origins. No TLS secrets, public
     # endpoints or system routes are needed to verify the group decisions.
     token = secrets.token_bytes(16)
+    checked = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_HEAD(self):
+            if self.path == "/health":
+                checked.set()
             self.send_response(204 if self.path == "/health" else 404)
             self.end_headers()
 
@@ -297,17 +315,18 @@ def exercise_fallback(start):
             stack.callback(worker.join, 2)
             stack.callback(server.shutdown)
             ports.append(server.server_port)
-        for dual, lite in product((False, True), repeat=2):
-            for tcp in ("AnyTLS · IPv4", "AnyTLS · IPv6 优先" if dual else "AnyTLS · Dual"):
-                cfg = fallback_profile(dual, lite, tcp, ports)
+        for dual, tcp in product((False, True), ("Standby 1", "Standby 2")):
+            for lite, parallel in ((True, False), (False, False), (False, True)):
+                cfg = fallback_profile(dual, lite, tcp, ports, parallel=parallel)
+                checked.clear()
                 with start(cfg):
                     pending = set(ports)
                     until = time.monotonic() + 6
                     while pending and time.monotonic() < until:
                         time.sleep(.08)
                         pending = {p for p in pending if not available(cfg["mixed-port"], p)}
-                    if pending:
-                        raise RuntimeError(f"Failed local fallback {dual=} {lite=} {tcp=} {pending=}")
+                    if pending or not checked.wait(1):
+                        raise RuntimeError(f"Failed local fallback {dual=} {lite=} {parallel=} {tcp=} {pending=}")
                     count += len(ports)
     print("PASS", count, "loopback fallback connections using synthetic transports")
 

@@ -198,9 +198,9 @@ class Mobile:
 
     def describe(self):
         fmt = OPTIONS[self.kind.get()]
-        lanes = '2 条通道' if fmt.endswith('lite') else '通道数随服务器配置'
+        lanes = '两条按需通道' if fmt.endswith('lite') else '默认按需，可选并行模式'
         dns = '经网关解析' if fmt.startswith('private') else '优先在境内解析'
-        self.detail.config(text=f'按需下载，{lanes}  ·  未分类域名{dns}。')
+        self.detail.config(text=f'{lanes}  ·  未分类域名{dns}。')
 
     def select(self, event):
         if self.phase in ('ready', 'visible'):

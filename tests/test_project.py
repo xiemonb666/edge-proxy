@@ -41,13 +41,20 @@ class ProfileTest(unittest.TestCase):
                 names = {n["name"] for n in obj["proxies"]}
                 names.update(g["name"] for g in obj["proxy-groups"])
                 self.assertEqual(len(names), len(obj["proxies"]) + len(obj["proxy-groups"]))
+                pools = obj["proxy-providers"]
+                self.assertEqual(set(pools), {"DLPool", "Standby"} | (set() if lite else {"AutoPool"}))
                 for group in obj["proxy-groups"]:
-                    if "use" in group:
+                    if group["type"] == "load-balance":
                         self.assertIn(group["use"], (["DLPool"], ["AutoPool"]))
                         self.assertIn(group["empty-fallback"], names)
                     else:
                         self.assertTrue(group["proxies"] and set(group["proxies"]) <= names)
-                for node in obj["proxies"]:
+                        if group["type"] == "fallback":
+                            self.assertEqual(group["use"], ["Standby"])
+                        else:
+                            self.assertNotIn("use", group)
+                    self.assertTrue(set(group.get("use", [])) <= pools.keys())
+                for node in [*obj["proxies"], *(n for pool in pools.values() for n in pool["payload"])]:
                     self.assertTrue(node["server"] and not node["skip-cert-verify"])
                     self.assertEqual(node["sni"], cfg["domain"])
                 providers = obj["rule-providers"]

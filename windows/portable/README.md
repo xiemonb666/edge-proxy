@@ -30,11 +30,15 @@ python -I -B -X utf8 .\windows\portable\build_kit.py --ipv4 192.0.2.123 --user o
 | 管理面板、查看订阅链接、连接服务器 | Windows OpenSSH、已配置的私钥和匹配的主机公钥 |
 | 手机扫码导入 | 同上，另需 Tk 和 OpenCV，二维码在本机生成 |
 | ChatGPT 证书检查、公开模型或数据集下载 | 正在运行的 Clash Verge Rev、匹配的规则模式订阅、Tk、PyYAML、psutil、requests |
-| 可选智能分流 | PyYAML、默认安装位置的 Clash Verge Rev、本版本生成且包含 ECH 和内置通道池的远程 YAML 订阅、本地规则缓存 |
+| 可选智能分流 | PyYAML、默认安装位置的 Clash Verge Rev、包含 ECH 和内置通道池的受支持远程 YAML 订阅、本地规则缓存 |
+
+新版完整订阅在 `Download` 中默认使用 `Adaptive transfer`，可在 `Transfer mode` 中选择 `On demand` 或 `Parallel`。新版轻量订阅固定两条按需通道，不显示模式选择。下载工具只说明订阅的默认设置，实际传输沿用 Verge 当前选择。
+
+智能分流入口兼容 v1.3.0、v1.3.1 的完整内置池布局。它会核对订阅地址指定的轻量或完整版本、DNS 模式、节点和分组，再用随包代码重建本地配置。新版的 `Standby` 仅使用 AnyTLS 身份，`DLPool` 和完整版的 `AutoPool` 仅使用 Hysteria 2 身份。混合版本或身份不一致时，请在 Verge 更新原订阅。
 
 控制台启动时只展示菜单。`EdgeConsole.exe --preview` 和 `EdgeConsole.exe --self-test` 均不执行入口。各 CMD 支持 `--help`。**管理面板、查看订阅、连接服务器和手机扫码的 `--check` 会通过 SSH 连接服务器。** 不要将这些命令用于离线测试。
 
-在安装 PyYAML 的环境中可用以下合成测试。测试仅使用临时目录和示例数据，覆盖 IPv4、双栈、四种 YAML 模式、模板参数和文件摘要。Windows 还会编译控制台并运行离线自检，批处理测试将实际操作替换为固定返回码。
+在安装 PyYAML 的环境中可用以下合成测试。测试仅使用临时目录和示例数据，覆盖 IPv4、双栈、四种 YAML 模式、新旧内置池、备用节点凭据、模板参数和文件摘要。Windows 还会编译控制台并运行离线自检，批处理测试将实际操作替换为固定返回码。
 
 ~~~powershell
 python -I -B -X utf8 .\windows\portable\test_kit.py

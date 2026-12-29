@@ -46,9 +46,26 @@ class TestSegments(unittest.TestCase):
     def test_size_policy(self):
         jobs, length = fetch.sizing(1421488104)
         self.assertEqual(jobs, 12)
-        self.assertEqual(length, 118457342)
+        self.assertEqual(length, 29614336)
+        self.assertEqual(fetch.sizing(1421488104, 12, 128), (12, 118457342))
         self.assertEqual(fetch.sizing(438000000), (6, 73000000))
         self.assertEqual(fetch.sizing(1421488104, 6, 80), (6, 78971562))
+
+    def test_rebalance_large_ranges_and_bound_request_growth(self):
+        mib = fetch.MIB
+        size = 1519984962
+        jobs, part = fetch.sizing(size)
+        self.assertEqual((jobs, part), (12, 31666354))
+        self.assertEqual((size + part - 1) // part, 48)
+        for n, cap in ((1023, 80), (1024, 32), (32768, 32), (65536, 64), (131072, 128), (524288, 128)):
+            jobs, part = fetch.sizing(n * mib)
+            count = (n * mib + part - 1) // part
+            self.assertLessEqual(part, cap * mib)
+            self.assertEqual(count % jobs, 0)
+            self.assertLessEqual(count, max(1024, n // 128) + jobs)
+        prior = 118457342
+        header = json.dumps(dict(size=1421488104, hash=HASH, part=prior)).encode() + b"\n"
+        self.assertEqual(fetch.parse_checkpoint(header, 1421488104, HASH)[0], prior)
 
     def test_logical_extent_and_non_sparse_fallback(self):
         n = 9 * fetch.MIB + 71

@@ -190,7 +190,11 @@ def prepare_file(stream, total, windows):
 def sizing(total, jobs=None, part_mib=None):
     large = total >= 1024 * MIB
     jobs = (12 if large else 6) if jobs is None else jobs
-    part_mib = (128 if large else 80) if part_mib is None else part_mib
+    if part_mib is None:
+        # Give free workers another range instead of waiting on a single slow
+        # connection for the whole transfer. Cap request growth on huge files.
+        # Existing checkpoints keep their stored part size in _download.
+        part_mib = min(128, max(32, math.ceil(total / (1024 * MIB)))) if large else 80
     waves = math.ceil(total / (jobs * part_mib * MIB))
     return jobs, max(MIB, math.ceil(total / (jobs * waves)))
 

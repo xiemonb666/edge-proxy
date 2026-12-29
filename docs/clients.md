@@ -25,7 +25,7 @@ sudo proxyctl device link tablet private-lite
 
 ## 更新已有订阅
 
-**Clash Verge Rev** 在订阅页刷新对应卡片并选中它。保留其他配置和原链接。已经记住的手动选择可能跨版本保留，想用默认行为时，把网关组切回 `Auto`，把 `Download` 切回 `Adaptive transfer`。
+**Clash Verge Rev** 在订阅页刷新对应卡片并选中它。保留其他配置和原链接。客户端可能记住手动选择，更新后请按下方的[下载模式](#下载模式)核对。
 
 **iPad 或手机上的 Clash Mi** 可按下面的顺序检查。不同系统和商店版本的菜单名称可能略有变化。更新或调整覆写可能重建 VPN，先等重要传输结束。
 
@@ -36,23 +36,28 @@ sudo proxyctl device link tablet private-lite
 
 如果管理员已轮换凭据或撤销了旧身份，刷新原链接可能失败。请使用当前设备有效的新链接。服务端更新、客户端刷新和系统 VPN 重新载入是三个独立步骤。
 
-双栈网关使用 v1.3.1 时，打开 `Auto` 或 `Adaptive transfer` 可以看到两个独立检查的 TCP 备用节点，依次为 `AnyTLS · IPv6 优先` 和 `AnyTLS · IPv4`。`Low latency` 中仍有 `AnyTLS · Dual`。实际走哪条线路请看连接页。没有可用 IPv6 时，允许优先节点选用 IPv4。手机系统或客户端可能完全关闭 IPv6。
+v1.3.2 的 `Auto` 和 `Adaptive transfer` 共享两个 TCP 备用节点及其健康检查。`Standby 1` 在双栈网关上优先使用 IPv6，只有 IPv4 时通过内置地址表连接。`Standby 2` 直接连接固定 IPv4 地址。日常排名组 `Low latency` 仍有独立的 `AnyTLS · Dual`。实际走哪条线路请看连接页。
 
 ## 下载模式
 
-通常保留 **Download → Adaptive transfer** 即可。该组根据新连接自动启用，启动后无需专门切换到 `Fast transfer`。v1.3.1 按域名区分交互、认证与下载。比如 Hugging Face 的推理接口优先走交互组，模型文件域名通常走下载组。网关无法从加密的 HTTPS 请求中预知响应体积，同一域名的小文件也可能进入下载组。浏览器在同一连接中复用多个请求时，这些请求沿用原来的线路。
+**恢复默认设置**时，在网关组选择 `Auto`，在 `Download` 选择 `Adaptive transfer`。完整版还要在 `Transfer mode` 选择 `On demand`。轻量版没有 `Transfer mode`，会直接使用两条自适应通道。
+
+**旧版手选过 `Fast transfer` 的用户**请在刷新后重新核对设置。v1.3.2 的 Mihomo 配置已移除这个选项。要继续使用原来的高速池，在完整版保留 `Download → Adaptive transfer`，再将 `Transfer mode` 改为 `Parallel`。轻量版原本就共用同一下载池，保留默认设置即可。客户端可能丢弃旧选择，请勿假定会自动迁移。引用旧组名的自定义规则也需要改为 `Download`。
 
 | 选择 | 适合的情况 | 新连接如何处理 |
 | --- | --- | --- |
-| `Adaptive transfer` | 默认选择，网络容量未知或经常变化 | 完整版通过 `On demand` 按新连接轮转，通道不预设下载速率。轻量版使用 `Parallel` 的两条自适应通道。两者都保留 AnyTLS 回退 |
-| `Fast transfer` | 已确认有充足带宽，且应用会建立多个连接 | 完整版通过 `Parallel` 使用安装时设置的每通道目标速率。轻量版与默认模式共用同一池。两者都保留 AnyTLS 回退 |
-| `DL · Adaptive` | 希望多个请求共用一条自适应下载通道 | 手动选择独立的 Hysteria 2 会话，需要 UDP 可用 |
-| `DL · Gentle 3 Mbps` | 希望减少对其他应用的影响 | 手动选择一条目标约 3 Mbps 的 Hysteria 2 通道，需要 UDP 可用。协议开销、补发和其他流量另计 |
-| `AnyTLS · Dual` | UDP 不稳定，想直接使用 TCP | 通过订阅内置的网关地址建立 AnyTLS 连接 |
+| 完整版 `Transfer mode → On demand` | 默认选择，网络容量未知或经常变化 | 按新连接轮转，通道不预设下载速率，保留 AnyTLS 回退 |
+| 完整版 `Transfer mode → Parallel` | 已确认有充足带宽，且应用会建立多个连接 | 使用安装时设置的每通道目标速率，保留 AnyTLS 回退 |
+| 轻量版 `Download → Adaptive transfer` | 手机、平板或希望减少连接数 | 在两条自适应通道间轮转，保留 AnyTLS 回退 |
+| `Download → DL · Adaptive` | 希望多个请求共用一条自适应下载通道 | 固定使用独立的 Hysteria 2 会话，需要 UDP 可用 |
+| `Download → DL · Gentle 3 Mbps` | 希望减少对其他应用的影响 | 固定使用一条目标约 3 Mbps 的 Hysteria 2 通道，需要 UDP 可用。协议开销、补发和其他流量另计 |
+| `Download → AnyTLS · Dual` | UDP 不稳定，想直接使用 TCP | 通过订阅内置的网关地址建立 AnyTLS 连接 |
+
+订阅按域名区分交互、认证与下载。比如 Hugging Face 的推理接口优先走交互组，模型文件域名通常走下载组。网关无法从加密的 HTTPS 请求中预知响应体积，同一域名的小文件也可能进入下载组。
 
 下载池按连接分配通道，单条 HTTPS 连接保持完整。应用需要自行支持并行下载，或使用[可选的大文件下载器](architecture.md#可选的大文件下载)。网络拥塞时，更多通道也可能拖慢其他请求。切换选项后请用新连接观察，已中断的传输可能需要应用重试或续传。
 
-原生 sing-box 的 `Download` 也提供自适应、高速、低速和 TCP 选项。前两组按 URL 测试结果选路，没有 Mihomo 的内联轮转池。低速通道使用 IPv4。面板中的 **4** 提供 TUN 配置，**5** 提供本机代理配置。
+原生 sing-box 的 `Download` 仍提供 `Adaptive transfer`、`Fast transfer`、低速和 TCP 选项。前两组按 URL 测试结果选路，没有 Mihomo 的内联轮转池。低速通道使用 IPv4。面板中的 **4** 提供 TUN 配置，**5** 提供本机代理配置。
 
 在 Wi-Fi 与蜂窝网络切换、运营商突然停止传送 UDP 或网关变更时，新的 TCP 备用线路需要时间才能生效。已断开的 HTTP 请求和视频播放可能需要应用重试。支持断点续传的大文件下载器可以减少重复传输。检查时请保留证书校验，切勿为消除告警启用跳过验证。
 
@@ -66,7 +71,7 @@ sudo proxyctl device link tablet private-lite
 
 ## 如何确认新配置已生效
 
-1. **看配置结构。** v1.3.1 双栈 YAML 的顶层有 7 个节点，仅 IPv4 网关有 5 个。完整版另有 `AutoPool` 和 `DLPool` 两个内联池，轻量版只有 `DLPool`。有些界面会把池内节点另列。完整版可以看到 `On demand`，轻量版没有这个组。若出现无法识别 `inline`、MRS 或 `ech-opts` 的错误，请核对内核版本和导入方式。
+1. **看配置结构。** v1.3.2 双栈 YAML 的顶层有 7 个节点，仅 IPv4 网关有 5 个。两版都有 `Standby` 和 `DLPool` 两个内联提供方，完整版还有 `AutoPool`。有些界面会把池内节点另列。完整版可以看到 `Transfer mode` 和 `On demand`，轻量版没有这两个组。若出现无法识别 `inline`、MRS 或 `ech-opts` 的错误，请核对内核版本和导入方式。
 2. **看规则集。** `SitesCN` 与 `IPCN` 处理境内域名和 IP，`SitesPrivate` 处理私有名称，`SitesWorld` 处理境外域名。首次需要经网关 TCP 443 获取 [MetaCubeX 规则](https://github.com/MetaCubeX/meta-rules-dat)。若没有记录，检查规则下载权限、网关可达性、设备时间和证书。没有缓存时，分类可能不完整。
 3. **看新连接。** 在连接页核对目标、命中规则和实际线路。境内网站通常命中 `DIRECT`，聊天和认证走网关，已知下载域名走 `Download`。健康检查的 204 响应只说明检查端点当时可达，账号权限和网站响应需要另行判断。
 4. **遇到单栈或 UDP 故障。** 标有“优先”的节点允许使用另一个地址族。可先试 `AnyTLS · Dual`。在 IPv4 可用而域名覆写异常时，`AnyTLS · IPv4` 可直接连接订阅中的 IPv4 地址，仍校验证书主机名。手动选择后，记得按需恢复自动组。

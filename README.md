@@ -10,14 +10,14 @@
 
 ## 新版功能
 
-- v1.3.1 缩短了活跃线路的故障检查间隔。网关有双栈地址时，网页和下载各自保留 IPv6 优先、独立 IPv4 两个 TCP 备用入口。刷新原订阅即可使用。见[切换实测与局限](docs/validation.md#v131-故障回退)。
-
+- v1.3.2 的 Mihomo 订阅让日常和下载组共用两条 TCP 备用线路的健康检查。下载组启动时只检查所选池。活跃组沿用 v1.3.1 的 12 秒检查间隔，实际恢复时间还取决于超时和应用重试。空闲时可以跳过检查，已有 QUIC 连接仍可能发送保活包。见[检查机制](docs/architecture.md#选择线路和健康检查)和[v1.3.1 切换实测](docs/validation.md#v131-故障回退)。
+- 升级后刷新原订阅。默认保留 `Download → Adaptive transfer`，完整版在 `Transfer mode` 选择 `On demand`。以前手选 `Fast transfer` 的用户可将 `Transfer mode` 改为 `Parallel`。轻量版只用一个下载池，无需切换。原生 sing-box 选项保持不变。
 - 打开规则模式即可使用[按需下载](docs/clients.md#下载模式)。已识别的下载、软件分发和视频内容流量默认分到自适应连接池，聊天、登录和推理请求走日常线路。多个新请求能并行，单条端到端 HTTPS 连接保持完整。网络不支持 UDP 时，自动组选用 TCP 备份。
 - [Clash Mi 和 Verge](docs/clients.md) 现在通过内置地址列表选择可用地址族。双栈配置保留 IPv6 优先节点和独立的 IPv4 TCP 备份。首次加载减少重复测速。境内直连结合域名和 IP 数据库，未收录的普通域名也可按解析地址判断。
 - 安装器读取可用 CPU、内存、cgroup 限制与网卡发送队列来估算并行度和缓冲区。手工指定的参数优先。默认下载通道根据网络反馈调速，虚拟网卡的标称速率仅供参考。
 - [Windows 本地控制台](windows/portable/README.md) 支持按行重绘、键盘导航与八个工具。可以在本机编译和生成自己的工具包。控制台启动时不联网，管理操作通过 SSH 完成。
 - 加强 TLS 转发的半关闭处理、备用加密 DNS 和大文件断点恢复。现代订阅保留证书验证、TLS 1.3 和 ECH。公网域名、IP、时序和部分长度模式仍可观察。见[保护范围](docs/privacy.md)。
-- 从旧版升级后刷新原订阅。使用完整配置可保留自动分组和地理规则。仅导入 URI 的客户端需自行配置分流。升级会保留设备身份和当前流量账本。
+- 使用完整配置可保留自动分组和地理规则。仅导入 URI 的客户端需自行配置分流。升级会保留设备身份和当前流量账本。
 
 ## 快速安装
 
@@ -26,17 +26,17 @@
 3. 建议先做云快照并保留控制台入口。安装器管理本机入站策略、内核网络参数、流量表、服务和证书。其他公网入站服务可能被拦截。避免在已有面板、Docker 网关、负载均衡器或共享 Web 主机上运行。
 4. 选择下面一种方式，在服务器里执行。向导会询问域名、证书账户邮箱及订阅协议。确认后才会申请证书。域名不需要带 `https://` 或路径。
 
-### 从 GitHub 安装 v1.3.1
+### 从 GitHub 安装 v1.3.2
 
 安装器将下载经过 SHA-256 校验的 Go 1.27.5，在临时目录编译本机 TLS 进程。源码只依赖 Go 标准库。安装期间需要访问 Go 官方下载站和 GitHub。
 
 以下命令下载固定版本，校验 SHA-256，随后启动交互向导。只在准备好的独立服务器上使用。运行前应审查脚本来源。同一仓库提供的散列可验证文件一致性，无法独立证明发布者身份。
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.1/edge-proxy-install.sh' -o "$f"; echo 'ae52f14c1c4fea32b12b3782c7481d42b18736bb51056f2a3e6f2c8d3cfc83a9  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.2/edge-proxy-install.sh' -o "$f"; echo '9aade869729704255c567f500c848f6e07c4dd117bc3cd97a31455e1779ee7ae  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
-[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.1/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.1/SHA256SUMS)
+[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.2/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.2/SHA256SUMS)
 
 仓库不提供可直接使用的订阅和演示服务器。安装后在自己的服务器运行 `sudo proxyctl`，按 L 获取订阅。网站为通用示例，未内置生产环境的域名或凭据。
 
@@ -86,7 +86,7 @@ sudo bash install.sh edge.example.org --cert-chain /path/fullchain.pem --cert-ke
 | `--interface` | 默认 IPv4 出口网卡。两种 IP 需共用此出口，才能完整统计网卡总量 |
 | `--ssh-port` | 追加要保留的 SSH 端口，可重复传入。程序也会探测 sshd 和当前 SSH 连接 |
 | `--label` | 节点标签，默认为 Gateway |
-| `--lanes`、`--lane-mbps` | 完整版默认按资源分配 2 至 10 条通道。后者仅用于手动 Fast transfer，每条默认声明 153 Mbps。自动模式不设此目标 |
+| `--lanes`、`--lane-mbps` | 完整版默认按资源分配 2 至 10 条通道。后者用于 Mihomo 完整版的 `Transfer mode → Parallel` 和原生 sing-box 的 `Fast transfer`，每条默认声明 153 Mbps。自适应模式不设此目标 |
 | `--cap-gb`、`--wire-gb` | 每月共享客户端上限 800 GB，公网接口保护值 1,800 GB。均按十进制计量 |
 
 安装完成后用 `sudo proxyctl check` 检查。仅需重建已安装版本的订阅时可用 `sudo proxyctl refresh`。此命令不会下载新版本，检测到活动 TCP 连接或者基础配置变化会中止。新版本在原机运行 `sudo bash install.sh` 即可就地更新。更新沿用现有设置和凭据，保留本月账本，期间服务会短暂重连。不要删除计量文件来修改限额。需要改变当月上限时先阅读[安全说明](SECURITY.md)。

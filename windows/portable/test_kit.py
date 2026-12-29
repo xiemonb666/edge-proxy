@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from copy import deepcopy
 import hashlib
 import importlib.util
 import os
@@ -146,6 +147,13 @@ class Kit(unittest.TestCase):
                 with patch.object(mobile, "ssh_read", return_value=url.replace(".", "x", 1)):
                     with self.assertRaises(mobile.DisplayError):
                         mobile.subscription(mobile.PRIMARY, fmt)
+                wrong = "private-lite" if fmt != "private-lite" else "lite"
+                with patch.object(mobile, "ssh_read", return_value=url):
+                    with self.assertRaises(mobile.DisplayError):
+                        mobile.subscription(mobile.PRIMARY, wrong)
+            with patch.object(mobile, "ssh_read", side_effect=AssertionError("invalid format")):
+                with self.assertRaises(mobile.DisplayError):
+                    mobile.subscription(mobile.PRIMARY, "Parallel")
 
     def test_profiles(self):
         # Exercise the public profile generator and its exact pool validator.
@@ -159,21 +167,65 @@ class Kit(unittest.TestCase):
             out = self.generate(ipv6=ip6)
             env = {k: str(self.base) for k in ("APPDATA", "ProgramFiles", "LOCALAPPDATA")}
             with patch.dict(os.environ, env), patch.dict(sys.modules), patch.object(sys, "path", sys.path[:]):
+                tk = types.ModuleType("tkinter")
+                tk.filedialog = None
+                for name in ("requests", "psutil"):
+                    sys.modules[name] = types.ModuleType(name)
+                sys.modules["tkinter"] = tk
+                hf = module(out / "personal/hf.py")
                 launcher = module(out / "personal/smart_launch.py")
                 launcher.setup()
                 import profiles
-                for fmt in ("clash", "lite", "private", "private-lite"):
-                    src = profiles.make(dict(domain=DOMAIN, ipv4=IP, ipv6=ip6, _ech_public=echo,
-                                             label="Sample", lanes=4, lane_mbps=80),
-                                        lite=fmt.endswith("lite"), private=fmt.startswith("private"))
-                    nodes = src["proxies"] + [n for pool in src["proxy-providers"].values()
-                                              for n in pool["payload"]]
-                    for n in nodes:
-                        n["password"] = ("a" if n["type"] == "hysteria2" else "b") * 43
-                    self.assertEqual(launcher.rebuild(src, fmt), src)
-                    nodes[0]["skip-cert-verify"] = True
-                    with self.assertRaises(launcher.Notice):
-                        launcher.rebuild(src, fmt)
+
+                def sample(settings, fmt, legacy):
+                    src = profiles.make(settings, lite=fmt.endswith("lite"), private=fmt.startswith("private"),
+                                        _legacy=legacy)
+                    for node in src["proxies"] + [n for pool in src["proxy-providers"].values()
+                                                 for n in pool["payload"]]:
+                        node["password"] = ("a" if node["type"] == "hysteria2" else "b") * 43
+                    return src
+
+                formats = ("clash", "lite", "private", "private-lite")
+                for fmt in formats:
+                    lite = fmt.endswith("lite")
+                    # The full format can also have exactly two lanes.
+                    settings = dict(domain=DOMAIN, ipv4=IP, ipv6=ip6, _ech_public=echo,
+                                    label="Sample", lanes=4 if ip6 else 2, lane_mbps=80)
+                    current = sample(settings, fmt, False)
+                    for legacy in (False, True):
+                        with self.subTest(ip6=ip6, fmt=fmt, legacy=legacy):
+                            src = sample(settings, fmt, legacy)
+                            self.assertEqual(hf.download_mode(src), "legacy" if legacy else
+                                             ("lite" if lite else "full"))
+                            rebuilt = launcher.rebuild(src, fmt)
+                            self.assertEqual(rebuilt, current)
+                            for name, pool in rebuilt["proxy-providers"].items():
+                                kind, token = ("anytls", "b") if name == "Standby" else ("hysteria2", "a")
+                                for node in pool["payload"]:
+                                    self.assertEqual((node["type"], node["password"]), (kind, token * 43))
+                            for wrong in (*formats, "Parallel"):
+                                if wrong != fmt:
+                                    with self.assertRaises(launcher.Notice):
+                                        launcher.rebuild(src, wrong)
+                            if not legacy:
+                                for override in ({"type": "hysteria2"}, {"password": "a"*43},
+                                                 {"down": "3 Mbps"}, {"skip-cert-verify": True}):
+                                    bad = deepcopy(src)
+                                    bad["proxy-providers"]["Standby"]["payload"][0].update(override)
+                                    with self.assertRaises(launcher.Notice):
+                                        launcher.rebuild(bad, fmt)
+                                bad = deepcopy(src)
+                                bad["proxy-providers"]["Standby"]["health-check"]["enable"] = 1
+                                with self.assertRaises(launcher.Notice):
+                                    launcher.rebuild(bad, fmt)
+                            bad = deepcopy(src)
+                            for node in bad["proxies"] + launcher.pool_nodes(bad["proxy-providers"]):
+                                node["password"] = "a" * 43
+                            with self.assertRaises(launcher.Notice):
+                                launcher.rebuild(bad, fmt)
+                            src["proxies"][0]["skip-cert-verify"] = True
+                            with self.assertRaises(launcher.Notice):
+                                launcher.rebuild(src, fmt)
 
     @unittest.skipUnless(os.name == "nt", "Windows .NET Framework only")
     def test_console(self):

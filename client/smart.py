@@ -86,7 +86,10 @@ def _inline_routes(src, gw):
             label=gw, domain=domain, ipv4=ip4, ipv6=ip6, _ech_public=ech,
             lanes=len(lanes), lane_mbps=int(down.split()[0]) if down else 0,
         )
-        expected = make(settings, lite=down is None)
+        # Provider names only select a local template. Verify the complete
+        # provider bodies, including the shared TCP check and both targets.
+        legacy_pool = "Standby" not in src["proxy-providers"]
+        expected = make(settings, lite=down is None, _legacy=legacy_pool)
         payload = [node for p in expected["proxy-providers"].values() for node in p["payload"]]
         for node in expected["proxies"] + payload:
             node["password"] = passwords[node["type"]]
@@ -96,6 +99,8 @@ def _inline_routes(src, gw):
                 raise ValueError
         if _matches(src["proxy-groups"], routes["proxy-groups"]):
             return routes
+        if not legacy_pool:
+            raise ValueError
 
         # Rebuild exact cached templates from trusted defaults. Never accept
         # arbitrary intervals, extra targets or a mixture of release fields.

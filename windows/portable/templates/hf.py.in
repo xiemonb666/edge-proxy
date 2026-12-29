@@ -339,17 +339,45 @@ def execute(core, url, proxy, dest, digest, size, *, save=None):
         progress.join(1)
 
 
+def download_mode(cfg):
+    """Describe the generated default, without assuming the user's live selection."""
+    groups = cfg.get('proxy-groups')
+    pools = cfg.get('proxy-providers')
+    if not isinstance(groups, list) or not isinstance(pools, dict):
+        return None
+    routes = {g['name']: g.get('proxies') for g in groups
+              if isinstance(g, dict) and isinstance(g.get('name'), str)}
+    download, primary = routes.get('Download'), routes.get('Adaptive transfer')
+    if (not isinstance(download, list) or download[:1] != ['Adaptive transfer']
+            or not isinstance(primary, list) or 'DLPool' not in pools):
+        return None
+    if 'Standby' in pools:
+        if 'Fast transfer' in download:
+            return None
+        if 'AutoPool' in pools:
+            if primary == ['Transfer mode'] and routes.get('Transfer mode') == ['On demand', 'Parallel']:
+                return 'full'
+        elif primary == ['Parallel'] and 'Transfer mode' not in routes:
+            return 'lite'
+    elif 'Fast transfer' in download and 'Transfer mode' not in routes:
+        if primary[:1] == (['On demand'] if 'AutoPool' in pools else ['Parallel']):
+            return 'legacy'
+    return None
+
+
 def show_route(cfg):
     print('使用本机 Verge 的 Download 组，不切换系统代理或 TUN。')
     print('若同时启用了其他 VPN，叠加路由可能影响速度。')
-    modes = cfg.get('proxy-groups') or []
-    available = next((g.get('proxies') or [] for g in modes
-                      if isinstance(g, dict) and g.get('name') == 'Download'), [])
-    if 'AutoPool' in (cfg.get('proxy-providers') or {}) or ('Adaptive transfer' in available and 'Parallel' in next((g.get('proxies', []) for g in modes if g.get('name') == 'Adaptive transfer'), [])):
+    mode = download_mode(cfg)
+    if mode:
         print('下载组默认按需启用并行通道，无需手动选择节点。')
+        if mode == 'full':
+            print('完整版在 Transfer mode 中选择 On demand 或 Parallel，默认 On demand。')
+        elif mode == 'lite':
+            print('轻量版使用两条按需通道。')
         print('每个文件校验完整性，未完成的分段可重试。')
     else:
-        print('检测到旧版下载组。建议先在 Verge 刷新订阅。')
+        print('未识别下载组结构。建议先在 Verge 刷新订阅。')
     print('仅下载支持分段的公开文件，不登录、不解压、不运行。')
 
 

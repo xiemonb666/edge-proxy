@@ -61,17 +61,34 @@ class RouteInvariants(unittest.TestCase):
             self.assertIs(node["skip-cert-verify"], False)
         for group in groups.values():
             self.assertFalse(set(group.get("proxies", [])) - nodes.keys() - groups.keys())
+            self.assertFalse(set(group.get("use", [])) - profile["proxy-providers"].keys())
 
         download = next(r.split(",")[2] for r in profile["rules"]
                         if r.startswith(f"DOMAIN-SUFFIX,{BULK[0]},"))
         choices = groups[download]["proxies"]
-        modes = [groups[name] for name in choices if name in groups]
-        # Both single-session and parallel downloads need automatic TCP recovery.
-        primaries = [mode["proxies"][0] for mode in modes]
-        self.assertTrue(primaries)
-        self.assertTrue(all(groups.get(name, {}).get("type") == "load-balance" for name in primaries))
-        for mode in modes:
+        # Manual single-session overrides stay separate. All pool choices must
+        # pass through one fallback, with the same standby order as browsing.
+        self.assertEqual([name for name in choices if name in groups], ["Adaptive transfer"])
+        self.assertEqual(choices[0], "Adaptive transfer")
+        policies = [groups[choices[0]], groups[groups[cfg["label"]]["proxies"][0]]]
+        self.assertEqual(policies[1]["name"], "Auto")
+        for mode in policies:
             self.assertEqual(mode["type"], "fallback")
-            backups = {nodes[n]["server"] for n in mode["proxies"][1:]
-                       if n in nodes and nodes[n]["type"] == "anytls"}
-            self.assertEqual(backups, {domain, ip4})
+            self.assertEqual(len(mode["proxies"]), 1)
+            self.assertEqual(mode["use"], ["Standby"])
+            backups = profile["proxy-providers"][mode["use"][0]]["payload"]
+            self.assertEqual([(n["type"], n["server"]) for n in backups],
+                             [("anytls", domain), ("anytls", ip4)])
+        primary = groups[policies[0]["proxies"][0]]
+        if "AutoPool" in profile["proxy-providers"]:
+            self.assertEqual(primary["type"], "select")
+            self.assertEqual(primary["proxies"], ["On demand", "Parallel"])
+            routes = [groups[key] for key in primary["proxies"]]
+        else:
+            self.assertEqual(primary["name"], "Parallel")
+            routes = [primary]
+        for route in routes:
+            self.assertEqual(route["type"], "load-balance")
+            self.assertEqual(route["strategy"], "round-robin")
+            self.assertEqual(route["use"], ["DLPool" if route["name"] == "Parallel" else "AutoPool"])
+            self.assertEqual(nodes[route["empty-fallback"]]["type"], "anytls")
