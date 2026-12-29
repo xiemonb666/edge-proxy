@@ -10,6 +10,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]];then
     echo 'sudo bash install.sh example.org --cert-chain /path/fullchain.pem --cert-key /path/privkey.pem'
     echo '--label Gateway --interface eth0 --ssh-port 22 --ipv4 ADDRESS --ipv6 ADDRESS'
     echo '--cap-gb 800 --wire-gb 1800 --lane-mbps 153'
+    echo 'Optional measured budgets for new hosts: --queue-mbps TOTAL or --pool-lanes COUNT --pool-mbps EACH'
     echo 'Download lanes adapt to CPU, memory and TX queues. Optional override: --lanes 2..10.'
     exit 0
 fi
@@ -30,7 +31,7 @@ while (($#)); do
         --agree-tos) terms=yes; shift ;;
         --cert-chain) chain=${2:?missing certificate}; args+=("$1" "$2"); shift 2 ;;
         --cert-key) key=${2:?missing private key}; args+=("$1" "$2"); shift 2 ;;
-        --ipv4|--ipv6|--interface|--ssh-port|--label|--lanes|--lane-mbps|--cap-gb|--wire-gb)
+        --ipv4|--ipv6|--interface|--ssh-port|--label|--lanes|--lane-mbps|--pool-lanes|--pool-mbps|--queue-mbps|--cap-gb|--wire-gb)
             args+=("$1" "${2?missing option value}"); shift 2 ;;
         --help|-h)
             echo 'sudo bash install.sh <domain> --email <address> --agree-tos'

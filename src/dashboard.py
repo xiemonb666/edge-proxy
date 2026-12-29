@@ -3,6 +3,7 @@
 import argparse
 import collections
 import datetime as dt
+import errno
 import json
 import os
 import re
@@ -82,12 +83,20 @@ def amount(n):
         n /= 1024
 
 
-def rate(n):
+def rate(n, *, as_bytes=False):
+    """Format measured bytes per second in decimal units, independent of quotas."""
     if n is None:
         return "采样中"
-    if n >= 125_000_000:
-        return f"{n * 8 / 1e9:.2f} Gbps"
-    return f"{n * 8 / 1e6:.2f} Mbps" if n >= 125000 else f"{n * 8 / 1000:.1f} Kbps"
+    value = n if as_bytes else n * 8
+    unit = "B/s" if as_bytes else "bps"
+    # Promote rounded boundaries too, keeping each unit below 1000.
+    if round(value / 1e6, 2) >= 1000:
+        return f"{value / 1e9:.2f} G{unit}"
+    if round(value / 1000, 1) >= 1000:
+        return f"{value / 1e6:.2f} M{unit}"
+    if value >= 1000:
+        return f"{value / 1000:.1f} {'k' if as_bytes else 'K'}{unit}"
+    return f"{value:g} {unit}"
 
 
 def traffic(n):
@@ -100,6 +109,16 @@ def traffic(n):
             whole, rest = divmod(n, scale)
             tail = f"{rest * 1000 // scale:03d}".rstrip("0")
             return str(whole) + ("." + tail if tail else "") + " " + suffix
+
+
+def compact_pair(title, first, second, w):
+    """Keep both directions and their units together on a small terminal."""
+    left, right = first.replace(" ", ""), second.replace(" ", "")
+    row = line(title, left, " ", right)
+    if row.cell_len <= w:
+        return row
+    row = line(left, " ", right)
+    return row if row.cell_len <= w else line(left, right)
 
 
 def gauge(title, n, total, width):
@@ -228,7 +247,10 @@ def machine(s, w):
     if not sysinfo:
         return line(("系统采样不可用", WARM))
     cpu = "—" if s.get("cpu_percent") is None else f"{s['cpu_percent']:.1f}%"
-    resources = line("CPU ", (cpu, BRIGHT), "  内存 ", (amount(sysinfo["used"]), BRIGHT))
+    used = amount(sysinfo["used"])
+    if w < 28:
+        return line("CPU ", (cpu, BRIGHT), " 内存", (used.replace(" ", ""), BRIGHT))
+    resources = line("CPU ", (cpu, BRIGHT), "  内存 ", (used, BRIGHT))
     if w >= 48:
         resources.append(" / " + amount(sysinfo["memory"]))
     if w >= 64:
@@ -280,7 +302,12 @@ def summary(cfg, s, hist, w, h):
             quota.append(gauge(name, m[k], m["caps"][k], w))
         if h >= 10:
             label = "客户端累计  上传 " if w >= 46 else "累计上传 "
-            quota.append(line(label, traffic(m["up"]), "  下载 ", traffic(m["down"])))
+            up, down = traffic(m["up"]), traffic(m["down"])
+            row = line(label, up, "  下载 ", down)
+            if row.cell_len > w:
+                row = compact_pair("累计", "↑" + up, "↓" + down, w)
+            if row.cell_len <= w:
+                quota.append(row)
     else:
         quota.append(line(("计量不可用", BAD), "  按 C 检查"))
     speeds = []
@@ -290,10 +317,13 @@ def summary(cfg, s, hist, w, h):
         speeds.append(heading("实时速率", w, hint))
     if not m:
         speeds.append(line(("上传与下载速率不可用", WARM)))
-    elif h >= 9 or w < 32:
+    elif h >= 9 or w < 36:
         for k, name, color in (("up", "上传", BRIGHT), ("down", "下载", MINT)):
             value = line((rate(r[k]), color))
             speed = line(name, "  ", " " * max(0, 12 - value.cell_len), value)
+            if w >= 48:
+                other = rate(r[k], as_bytes=True) if r[k] is not None else ""
+                speed.append(other.rjust(14))
             size = min(72, w - speed.cell_len - 3)
             if size > 3 and chart:
                 speed.append("   " + spark(hist.get(k, ()), size), style=color)
@@ -304,7 +334,11 @@ def summary(cfg, s, hist, w, h):
         speeds.append(line(("网卡统计不可用", WARM)))
     elif h >= 13:
         dev = s["interface"] if w >= 56 else "网卡"
-        speeds.append(line(dev, "  收 ", rate(r["rx_bytes"]), "  发 ", rate(r["tx_bytes"])))
+        rx, tx = rate(r["rx_bytes"]), rate(r["tx_bytes"])
+        row = line(dev, "  收 ", rx, "  发 ", tx)
+        if row.cell_len > w:
+            row = compact_pair("网卡", "收" + rx, "发" + tx, w)
+        speeds.append(row)
     sessions = []
     if h >= 15:
         sessions.append(heading("应用连接", w, "2 查看设备"))
@@ -312,7 +346,7 @@ def summary(cfg, s, hist, w, h):
     if h >= 11 and w < 48 and s.get("sessions"):
         a = s["sessions"]
         sessions.append(
-            line("HY2 ", a["hysteria2"], "  AnyTLS ", a["anytls"], "  未归属 ", a["unknown"])
+            line("HY2 ", a["hysteria2"], " AnyTLS ", a["anytls"], " 未归属 ", a["unknown"])
         )
     health = [unit_line(s, w), cert_line(s.get("certificate"), w), machine(s, w)]
     if h > sum(map(len, (quota, speeds, sessions, health))):
@@ -372,7 +406,7 @@ def network_page(s, h, w):
     m = s.get("usage") or {}
     ena = s.get("ena") or {}
     ram = s.get("service_memory") or {}
-    rows = [heading("网卡  " + s["interface"], w)]
+    rows = [heading("网卡  " + s["interface"], w, "速率 / 累计" if w < 36 else "")]
     for key, label, color in (("rx", "接收", BRIGHT), ("tx", "发送", MINT)):
         k = key + "_bytes"
         total = amount(nic.get(k))
@@ -380,6 +414,8 @@ def network_page(s, h, w):
             total = total.replace(".0 ", " ").replace(" ", "")
         value = (rate(r[k]), color) if nic else ("不可用", WARM)
         row = line(label, " ", value, "  累计 " if w >= 36 else "  ", total)
+        if row.cell_len > w:
+            row = line(label, " ", (value[0].replace(" ", ""), value[1]), " ", total)
         if w >= 60:
             row.append(
                 f"  丢弃 {nic.get(key + '_dropped', '—')}  错误 {nic.get(key + '_errors', '—')}"
@@ -389,7 +425,9 @@ def network_page(s, h, w):
         rows.append(
             line("丢弃  收 ", nic.get("rx_dropped", "—"), "   发 ", nic.get("tx_dropped", "—"))
         )
-    rows.append(line("TCP ", info.get("cc", "—"), "  根队列 ", q.get("root", "—")))
+    pace_mbps = q.get("rate_mbps")
+    pace = f"  {pace_mbps:g} Mbps" if isinstance(pace_mbps, (int, float)) and pace_mbps > 0 else ""
+    rows.append(line("TCP ", info.get("cc", "—"), "  根队列 ", q.get("root", "—"), pace))
     rows.append(line("FQ-CoDel × ", q.get("fq_codel", "—"), "   队列丢包 ", q.get("drops", "—")))
     compact = h < 16
     limits = line(
@@ -534,24 +572,29 @@ def keypress(timeout):
     import tty
 
     fd = sys.stdin.fileno()
-    saved = termios.tcgetattr(fd)
     try:
-        tty.setcbreak(fd)
-        if not select.select([fd], [], [], max(0, timeout))[0]:
-            return ""
-        raw = os.read(fd, 10)
-        if raw in (b"\x03", b"\x04", b""):
-            return "q"
-        return {
-            b"\x1b[A": "up",
-            b"\x1b[B": "down",
-            b"\x1b[C": "right",
-            b"\x1b[D": "left",
-            b"\x1b": "q",
-            b"\t": "right",
-        }.get(raw, raw.decode(errors="ignore").lower()[:1])
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        saved = termios.tcgetattr(fd)
+        try:
+            # TCSAFLUSH would discard keys typed during a slow sample.
+            tty.setcbreak(fd, termios.TCSANOW)
+            if not select.select([fd], [], [], max(0, timeout))[0]:
+                return ""
+            raw = os.read(fd, 10)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    except termios.error:
+        # SSH can close the PTY even while restoring its attributes.
+        return "q"
+    if raw in (b"\x03", b"\x04", b""):
+        return "q"
+    return {
+        b"\x1b[A": "up",
+        b"\x1b[B": "down",
+        b"\x1b[C": "right",
+        b"\x1b[D": "left",
+        b"\x1b": "q",
+        b"\t": "right",
+    }.get(raw, raw.decode(errors="ignore").lower()[:1])
 
 
 def operation(c, key, who, s):
@@ -670,12 +713,15 @@ def main(cfg, argv, snapshot=False):
     offset = 0
 
     def sample(force=False):
-        s = telemetry.refresh(time.monotonic(), force)
+        started = time.monotonic()
+        s = telemetry.refresh(started, force)
         for k, points in hist.items():
             points.append(s["rates_Bps"][k])
-        return s
+        # Include probe latency in the interval. After an overrun the next
+        # sample starts a fresh interval, with no backlog of missed polls.
+        return s, started + args.interval
 
-    first = sample()
+    s, tick = sample()
     if (
         snapshot
         or args.json
@@ -684,7 +730,7 @@ def main(cfg, argv, snapshot=False):
         or not (sys.stdin.isatty() and c.is_terminal)
     ):
         time.sleep(0.5)
-        s = sample()
+        s, _ = sample()
         if args.json:
             print(json.dumps(s, ensure_ascii=False))
         else:
@@ -693,15 +739,13 @@ def main(cfg, argv, snapshot=False):
         return
     try:
         with c.screen(hide_cursor=True):
-            s = first
             before = None
-            tick = time.monotonic() + args.interval
             while True:
                 roster = s.get("roster") or [None]
                 w, h = c.size
                 view = render(cfg, s, hist, page, index, w, h, offset=offset)
                 before = paint(c, view, before, w, h)
-                key = keypress(tick - time.monotonic())
+                key = keypress(max(0, tick - time.monotonic()))
                 if key == "q":
                     break
                 if key in ("1", "2", "3", "4", "right", "left"):
@@ -728,11 +772,13 @@ def main(cfg, argv, snapshot=False):
                     key = "r"
                 if key == "r" or time.monotonic() >= tick:
                     selected = roster[index]
-                    s = sample(key == "r")
+                    s, tick = sample(key == "r")
                     updated = s.get("roster") or []
                     index = updated.index(selected) if selected in updated else 0
-                    tick = time.monotonic() + args.interval
-    except (KeyboardInterrupt, EOFError):
+    except (KeyboardInterrupt, EOFError, BrokenPipeError):
         pass
-    finally:
-        c.show_cursor(True)
+    except OSError as exc:
+        # The screen context restores the cursor on normal exit. Don't write
+        # to a disconnected terminal again if reading or teardown failed.
+        if exc.errno not in (errno.EIO, errno.EPIPE, errno.EBADF, errno.ENXIO):
+            raise

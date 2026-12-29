@@ -67,7 +67,7 @@ def settings(args):
         # An upgrade keeps manual values, including those set by pre-1.3 installs.
         budget = network.recommend(old["interface"])
         if old.get("auto_lanes") is True:
-            old["lanes"] = budget["lanes"]
+            old["lanes"] = max(old.get("pool_lanes", 0), budget["lanes"])
         old["memory_mib"] = budget["memory_mib"]
         return validate(old)
     if not args.domain:
@@ -125,6 +125,9 @@ def settings(args):
             auto_lanes=args.lanes is None,
             memory_mib=budget["memory_mib"],
             lane_mbps=args.lane_mbps,
+            pool_lanes=getattr(args, "pool_lanes", 0),
+            pool_mbps=getattr(args, "pool_mbps", 0),
+            queue_mbps=getattr(args, "queue_mbps", 0),
             client_bytes=args.cap_gb * 10**9,
             wire_bytes=args.wire_gb * 10**9,
             test_bytes=200 * 10**9,
@@ -330,6 +333,9 @@ def main():
     p.add_argument("--label", default="Gateway")
     p.add_argument("--lanes", type=int, help="Override resource-based concurrent transfer lanes (2-10)")
     p.add_argument("--lane-mbps", type=int, default=153)
+    p.add_argument("--pool-lanes", type=int, default=0)
+    p.add_argument("--pool-mbps", type=int, default=0, help="Measured per-session budget for full profiles")
+    p.add_argument("--queue-mbps", type=int, default=0, help="Measured aggregate egress budget")
     p.add_argument("--cap-gb", type=int, default=800)
     p.add_argument("--wire-gb", type=int, default=1800)
     p.add_argument("--cert-chain")

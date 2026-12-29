@@ -287,7 +287,12 @@ def clean_devices(updates, previous):
 
 
 def apply(cfg, new=False, start=True, members=None, hard=False, distribution=None, web_only=False,
-          before_write=None, drain=False):
+          before_write=None, drain=False, persist_pool=False):
+    if persist_pool:
+        current = load(CONFIG)
+        if (not web_only or any(k not in ("pool_lanes", "pool_mbps")
+                and cfg.get(k) != current.get(k) for k in cfg.keys() | current.keys())):
+            raise ValueError("Only download calibration can be changed")
     if drain and not web_only:
         raise ValueError("Drain is limited to profiles-only refresh")
     if web_only and (new or hard or members is not None or not start or not CREDS.is_file()
@@ -328,6 +333,8 @@ def apply(cfg, new=False, start=True, members=None, hard=False, distribution=Non
     updates.update(verified_chain(cfg))
     updates.update({SB: sb, HA: front, CREDS: dump(auth)})
     if web_only:
+        if persist_pool:
+            updates[CONFIG] = dump(cfg)
         return refresh_web(cfg, updates, drain=drain)
     if before_write is not None:
         for p in updates:
@@ -471,6 +478,54 @@ def status(cfg, details):
             )
 
 
+def manage_pool(cfg, args):
+    """Edit the generated download pool and settings in one web transaction."""
+    if not args:
+        print(json.dumps({k: cfg.get(k, 0) for k in ("pool_lanes", "pool_mbps")}))
+        return
+    drain = args[-1] == "--drain"
+    if drain:
+        args = args[:-1]
+    updated = dict(cfg)
+    if args == ["auto"]:
+        for k in ("pool_lanes", "pool_mbps"):
+            updated.pop(k, None)
+    elif len(args) == 2 and all(re.fullmatch(r"[1-9][0-9]{0,3}", v) for v in args):
+        updated.update(pool_lanes=int(args[0]), pool_mbps=int(args[1]))
+    else:
+        raise ValueError("pool [auto | LANES MBPS_PER_LANE] [--drain]")
+    validate(updated)
+    if cfg == updated:
+        print("Download pool unchanged")
+        return
+    apply(updated, web_only=True, drain=drain, persist_pool=True)
+    print("Download pool saved. Refresh the existing full subscription on each client.")
+
+
+def manage_queue(cfg, args):
+    import network
+
+    if not args:
+        print(json.dumps(network.queue_status(cfg)))
+        return
+    if len(args) != 1 or not re.fullmatch(r"off|[1-9][0-9]{1,3}", args[0]):
+        raise ValueError("queue [off|50..2000]")
+    mbps = 0 if args[0] == "off" else int(args[0])
+    updated = validate({**cfg, "queue_mbps": mbps})
+    require_quiet_link(cfg)
+    previous = network.set_rate(cfg, mbps)
+    try:
+        put(CONFIG, dump(updated))
+    except BaseException:
+        try:
+            network.set_rate(cfg, previous)
+        finally:
+            if load(CONFIG) != cfg:
+                put(CONFIG, dump(cfg))
+        raise
+    print(json.dumps(network.queue_status(updated)))
+
+
 def main():
     if os.geteuid():
         sys.exit("Use sudo proxyctl")
@@ -503,12 +558,18 @@ def main():
         )
         print("sudo proxyctl device  list | add NAME | link NAME [FORMAT] | revoke NAME")
         print("sudo proxyctl  panel | stats [--json] | certificate | renew | tls-check [--json]")
+        print("sudo proxyctl  pool [auto | LANES MBPS_PER_LANE] [--drain]")
+        print("sudo proxyctl  queue [off|50..2000]   shared egress Mbps")
         print("sudo proxyctl  installer [enable|verified|url|rotate|disable]")
         return
     with (ETC / "admin.lock").open("a") as fp:
         fcntl.flock(fp, fcntl.LOCK_EX)
         cfg = validate(load(CONFIG))
-        if action == "installer":
+        if action == "pool":
+            manage_pool(cfg, sys.argv[2:])
+        elif action == "queue":
+            manage_queue(cfg, sys.argv[2:])
+        elif action == "installer":
             distribution_action(cfg, sys.argv[2:])
         elif action == "link":
             link(cfg, sys.argv[2] if len(sys.argv) > 2 else "auto")

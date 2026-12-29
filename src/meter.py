@@ -13,6 +13,7 @@ import re
 import socket
 import subprocess as sp
 import time
+from threading import Thread
 
 from base import CONFIG, ETC, RUN, SOCK, STATE, dump, load, put
 from firewall import TABLE, rules, valid_device
@@ -122,13 +123,19 @@ def prepare(phase, period, used, caps):
     }
 
 
-def reset(cfg, phase, period, used, present):
+def reset(cfg, phase, period, used, present, *, pending_retry=False):
     caps = limits(cfg, phase)
     used = {k: min(int(used[k]), caps[k]) for k in KEYS} | {"up": int(used.get("up", 0))}
     used = adjusted(used)
     if min(used.values()) < 0:
         raise ValueError("Negative counter")
     record = prepare(phase, period, used, caps)
+    if pending_retry:
+        # A failed install may already have committed in the kernel. Book the
+        # outstanding grant once, then rebuild at that exact bound. Only the
+        # live polling loop may lend more after a successful durable rebuild.
+        # Repeated rejected transactions cannot ratchet the monthly bill.
+        record["grants"] = dict(record["last"])
     text = rules(
         cfg,
         pwd.getpwnam("sing-box").pw_uid,
@@ -233,12 +240,14 @@ def initialize(cfg):
             # Finish blocking client traffic before trusting a live sample.
             block_clients(retry=True)
         live = adjusted(counters())
+        if any(live["grants"][k] > old["grants"][k] for k in KEYS):
+            # The journal is written before the kernel grant. A newer live
+            # bound signals an inconsistent restore. Never write it down.
+            raise RuntimeError("Kernel grant exceeds durable accounting state")
         if old.get("sealing"):
             # Never reuse a table that may still contain the temporary drops.
             # Retain the pre-debited bound for any rolled-back counter.
             for k in KEYS:
-                if live["grants"][k] > old["grants"][k]:
-                    raise RuntimeError("Unexpected kernel grant while sealing")
                 if live[k] >= old["last"][k]:
                     used[k] = live[k]
             used["up"] = max(used["up"], live["up"])
@@ -252,7 +261,8 @@ def initialize(cfg):
             for k in KEYS
         ):
             return old
-    return reset(cfg, old["phase"], period, used, present)
+    return reset(cfg, old["phase"], period, used, present,
+                 pending_retry=bool(old.get("pending")))
 
 
 def publish(used, state, update=True):
@@ -277,10 +287,32 @@ def push(data):
             raise OSError("HAProxy refused map update")
 
 
+def _push_status(data):
+    try:
+        push(data)
+    except OSError:
+        pass
+
+
+def _poll_interval(used, caps, previous):
+    # Shorten the interval before reaching the half-grant refill point.
+    # A final monthly grant cannot be replenished, so ignore its margin.
+    near = any(
+        used["grants"][k] < caps[k] and used["grants"][k] - used[k] <= 3 * STEP[k] // 4
+        for k in KEYS
+    )
+    if all(used[k] == previous.get(k) for k in KEYS):
+        return 0.35 if near else 0.45
+    return 0.25 if near else 0.35
+
+
 def run(cfg):
     state = initialize(cfg)
-    lastpush = 0
+    previous = {}
+    next_publish = 0
+    worker = None
     while True:
+        started = time.monotonic()
         period = month()
         if period < state["month"]:
             raise RuntimeError("Clock went backwards")
@@ -291,15 +323,27 @@ def run(cfg):
             raise RuntimeError("Untrusted accounting state")
         if needs_credit(used, state["caps"]):
             state = reserve(cfg, state, adjusted(used))
-        if time.monotonic() - lastpush >= 3 or not lastpush:
-            data = publish(used, state)
+            # Both grants have just been refreshed. The sampled margins are stale.
+            interval = 0.35
+        else:
+            interval = _poll_interval(used, state["caps"], previous)
+        now = time.monotonic()
+        if now >= next_publish:
             try:
-                push(data)
+                data = publish(used, state)
             except OSError:
-                pass
-            # Publication and quota polling keep independent schedules during outages.
-            lastpush = time.monotonic()
-        time.sleep(0.45)
+                # Only the volatile status file is optional. Ledger errors propagate.
+                data = publish(used, state, False)
+            # Never wait for HAProxy or queue stale updates behind a slow push.
+            if worker is None or not worker.is_alive():
+                worker = Thread(target=_push_status, args=(data,), daemon=True)
+                try:
+                    worker.start()
+                except (OSError, RuntimeError):
+                    worker = None
+            next_publish = now + 3
+        previous = used
+        time.sleep(max(0, started + interval - time.monotonic()))
 
 
 def block_clients(retry=False):

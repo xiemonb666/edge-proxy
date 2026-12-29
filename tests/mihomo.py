@@ -122,6 +122,8 @@ def fixture():
         "download.docker.com": "Download", "download-cdn.jetbrains.com": "Download",
         "deb.debian.org": "Download", "static.rust-lang.org": "Download",
         "bucket.storage.googleapis.com": "Download",
+        "transfer.xethub-eu.hf.co": "Download", "github-cloud.s3.amazonaws.com": "Download",
+        "api.github.com": "Lab", "production.cloudfront.docker.com": "Download",
     }
     hosts = {
         "corp-v4.example.net": "223.5.5.5", "corp-v6.example.net": "2400:3200::1",

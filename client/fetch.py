@@ -191,10 +191,10 @@ def sizing(total, jobs=None, part_mib=None):
     large = total >= 1024 * MIB
     jobs = (12 if large else 6) if jobs is None else jobs
     if part_mib is None:
-        # Give free workers another range instead of waiting on a single slow
-        # connection for the whole transfer. Cap request growth on huge files.
-        # Existing checkpoints keep their stored part size in _download.
-        part_mib = min(128, max(32, math.ceil(total / (1024 * MIB)))) if large else 80
+        # Use a single balanced wave when the file fits. Range setup can
+        # dominate short downloads. Reassign late suffixes only on demand.
+        # A persisted layout still takes precedence on resume.
+        part_mib = 128 if large else 80
     waves = math.ceil(total / (jobs * part_mib * MIB))
     return jobs, max(MIB, math.ceil(total / (jobs * waves)))
 
@@ -212,6 +212,10 @@ class _RetryRange(OSError):
 
 class _IncompleteRange(_RetryRange):
     """The remote peer stopped before the promised range ended."""
+
+
+class _SlowTail(_RetryRange):
+    """Close an outlier before handing its unread suffix to idle workers."""
 
 
 class _ExpiredTarget(_RetryRange):
@@ -355,6 +359,13 @@ class TransferWindow:
                 raise _TransferStopped
             return epoch == self._epoch and self._clock() >= self._resume_at
 
+    def healthy(self):
+        with self._cv:
+            return (
+                self.limit == self.ceiling and not self._suspect
+                and not self.stopped.is_set() and self._clock() >= self._resume_at
+            )
+
     @contextmanager
     def slot(self):
         with self._cv:
@@ -427,7 +438,59 @@ class TransferWindow:
 def slow_tail(rate, reference, remaining):
     # Do not reconnect just because the entire path is slow. Compare only
     # against recently completed, sufficiently large ranges from this file.
-    return rate < min(3 * MIB, reference / 4) and remaining / max(1, rate) > 3
+    wait = remaining / max(1, rate)
+    if rate < min(3 * MIB, reference / 4) and wait > 3:
+        return True
+    # A long straggler can still be several MiB/s. Allow intervention only
+    # with a large remainder and a margin for another request. The caller
+    # requires spare workers, two slow intervals and a healthy origin.
+    return remaining >= 12 * MIB and reference >= 4 * MIB and rate < reference * 0.70 and wait > 4
+
+
+class _TailSamples:
+    """Require two consecutive slow intervals, even after a fast start."""
+
+    def __init__(self, cur, now):
+        self.cur, self.when = cur, now
+        self.previous = self.latest = None
+
+    def delayed(self, cur, remaining, now, references):
+        elapsed = now - self.when
+        if elapsed >= 1:
+            # The slow lane may already have two full observations by the
+            # time the first healthy peers complete. Keep them independently.
+            self.previous, self.latest = self.latest, (cur - self.cur) / elapsed
+            self.cur, self.when = cur, now
+        if self.previous is None or len(references) < 3:
+            return False
+        rate = max(self.previous, self.latest)
+        if 0 < elapsed < 1:
+            # A recovery in the current partial interval vetoes a handoff.
+            rate = max(rate, (cur - self.cur) / elapsed)
+        recent = [speed for end, speed in references if 0 <= now - end <= 30]
+        return len(recent) >= 3 and slow_tail(rate, statistics.median(recent), remaining)
+
+
+class _Part:
+    """One checkpoint row, even if the final suffix is handled out of order."""
+
+    def __init__(self, idx, lo, cur, hi):
+        self.idx, self.lo, self.saved, self.hi = idx, lo, cur, hi
+        self.pending = {}
+        self.first = None
+        self.retries = 0
+        self.shared = False
+
+    def advance(self, fp, slots, start, cur):
+        # A later fragment may finish first. Never persist a cursor beyond a
+        # hole. A restart can safely fetch any uncommitted suffix again.
+        if start > self.saved:
+            self.pending[start] = cur
+            return
+        while cur in self.pending:
+            cur = self.pending.pop(cur)
+        save_prefix(fp, slots, self.idx, cur - self.lo)
+        self.saved = cur
 
 
 def retry_delay(attempt, transient):
@@ -674,14 +737,22 @@ def _transfer(
     # requests, per-site TLS settings, current system proxy, or the user's VPN.
     window = TransferWindow(jobs, _transient)
     stop = window.stopped
-    mutex = threading.Lock()
+    mutex = threading.Condition(threading.Lock())
     stats = {"received": 0, "first": None, "first_chunk": None, "retries": 0}
     timing = []
     reference_rates = []
     deferred = []
     todo = iter(i for i in range(count) if i not in done)
+    unclaimed = count - len(done)
+    workers = min(jobs, unclaimed)
+    active = retired = 0
+    fragments = []
+
+    def idle_workers():
+        return workers - active - retired - len(fragments)
 
     def worker(index):
+        nonlocal active, retired, unclaimed
         # The HEAD session is handed to exactly one worker, never shared.
         client = nullcontext(source.origin) if index == 0 else session(proxy)
         with client as s, temp.open("r+b", buffering=0) as f:
@@ -689,28 +760,37 @@ def _transfer(
             while not stop.is_set():
                 with mutex:
                     idx = next(todo, None)
+                    if idx is None:
+                        # Keep warm sessions available for a bounded tail handoff.
+                        while active and not fragments and not stop.is_set():
+                            mutex.wait()
+                        if not fragments or stop.is_set():
+                            return
+                        block, cur, hi, first_attempt = fragments.pop()
+                    else:
+                        unclaimed -= 1
+                        first_attempt = 0
+                        lo = idx * part
+                        hi = min(total, lo + part)
+                        cur = lo + prefixes.get(idx, 0)
+                        block = _Part(idx, lo, cur, hi)
+                    active += 1
                     received_at_start = stats["received"]
-                if idx is None:
-                    break
-                lo = idx * part
-                hi = min(total, lo + part)
-                cur = lo + prefixes.get(idx, 0)
                 saved = initial = cur
-                begun = time.monotonic()
-                first = None
                 expired = False
                 try:
-                    for attempt in range(6):
+                    for attempt in range(first_attempt, 6):
                         try:
                             if stop.is_set():
                                 return
                             h = {"Range": f"bytes={cur}-{hi - 1}"}
                             if attempt:
-                                # Rebind through the next download lane.
-                                s.close()
+                                # A handed-off prefix already uses a different session.
+                                if attempt > first_attempt:
+                                    s.close()
                                 with mutex:
                                     stats["retries"] += 1
-                            from_byte = cur
+                                    block.retries += 1
                             # After two ordinary failures try resolving via GET.
                             # A refreshed HEAD already supplied a new signed link.
                             via_origin = attempt >= 2 and not expired
@@ -725,17 +805,23 @@ def _transfer(
                                     )
                                 if r.headers.get("Content-Encoding", "identity") != "identity":
                                     raise ValueError("Unexpected content encoding")
+                                sample = time.monotonic()
                                 with mutex:
                                     if stats["first"] is None:
-                                        stats["first"] = time.monotonic()
-                                if first is None:
-                                    first = time.monotonic()
-                                sample = time.monotonic()
+                                        stats["first"] = sample
+                                    if block.first is None:
+                                        block.first = sample
+                                monitor = (
+                                    _TailSamples(cur, sample)
+                                    if workers > 1 and not attempt and not block.shared else None
+                                )
                                 f.seek(cur)
                                 for buf in r.iter_content(128 * 1024):
                                     if stop.is_set():
                                         return
-                                    if detail and buf and stats["first_chunk"] is None:
+                                    if not buf:
+                                        continue
+                                    if detail and stats["first_chunk"] is None:
                                         with mutex:
                                             if stats["first_chunk"] is None:
                                                 stats["first_chunk"] = time.monotonic()
@@ -744,18 +830,20 @@ def _transfer(
                                     cur += len(buf)
                                     with mutex:
                                         if cur < hi and cur - saved >= SAVE_INTERVAL:
-                                            save_prefix(fp, slots, idx, cur - lo)
+                                            block.advance(fp, slots, initial, cur)
                                             saved = cur
                                         stats["received"] += len(buf)
-                                        lagging = len(done) >= count - 2 and len(reference_rates) >= 3
-                                        expected_rate = statistics.median(reference_rates) if lagging else 0
-                                    # A long, slow tail gets ONE retry for its unreceived
-                                    # suffix, never a speculative duplicate request.
-                                    age = time.monotonic() - sample
-                                    if lagging and attempt == 0 and age >= 2 and hi - cur > 2 * MIB:
-                                        rate = (cur - from_byte) / age
-                                        if slow_tail(rate, expected_rate, hi - cur):
-                                            raise _RetryRange("Slow tail")
+                                        if (
+                                            monitor and hi - cur > 2 * MIB
+                                            and monitor.delayed(
+                                                cur, hi - cur, time.monotonic(),
+                                                reference_rates if len(done) >= count - 2 else (),
+                                            )
+                                            and not unclaimed
+                                            and idle_workers() > 0
+                                            and not deferred and window.healthy()
+                                        ):
+                                            raise _SlowTail("Slow tail")
                                 if cur != hi:
                                     raise _IncompleteRange("Interrupted range")
                             break
@@ -766,6 +854,25 @@ def _transfer(
                             if isinstance(exc, requests.exceptions.SSLError) or stop.is_set():
                                 window.cancel()
                                 raise
+                            if isinstance(exc, _SlowTail):
+                                # Only the last two logical parts qualify, once each.
+                                # Close the old response before reusing idle peers.
+                                with mutex:
+                                    block.shared = True
+                                    if saved < cur:
+                                        block.advance(fp, slots, initial, cur)
+                                    saved = cur
+                                    remaining = hi - cur
+                                    width = min(3, idle_workers(), remaining // (2 * MIB))
+                                    if width > 0 and not deferred and window.healthy():
+                                        # Charge the leading fragment for the retry, and
+                                        # retain normal backoff for all transport errors.
+                                        for i in range(width - 1, -1, -1):
+                                            boundary = cur + remaining * i // width
+                                            fragments.append((block, boundary, hi, int(i == 0)))
+                                            hi = boundary
+                                        retired += 1
+                                        return
                             delay = retry_delay(attempt, _transient(exc))
                             if delay is None or cur >= hi:
                                 # Retire this worker after persistent transport failure.
@@ -781,26 +888,30 @@ def _transfer(
                             if stop.wait(0 if expired else delay):
                                 return
                 finally:
-                    if saved < cur < hi:
-                        with mutex:
-                            save_prefix(fp, slots, idx, cur - lo)
+                    with mutex:
+                        active -= 1
+                        mutex.notify_all()
+                        if saved < cur < hi:
+                            block.advance(fp, slots, initial, cur)
                 with mutex:
-                    if not attempt and hi - initial >= 4 * MIB:
-                        reference_rates.append((hi - initial) / max(0.001, time.monotonic() - sample))
+                    end = time.monotonic()
+                    if not attempt and not block.shared and hi - initial >= 4 * MIB:
+                        reference_rates.append((end, (hi - initial) / max(0.001, end - sample)))
                         del reference_rates[:-9]
-                    timing.append(
-                        (
-                            idx,
-                            round((first or begun) - start, 2),
-                            round(time.monotonic() - start, 2),
-                            attempt,
+                    block.advance(fp, slots, initial, hi)
+                    if block.saved == block.hi:
+                        timing.append(
+                            (
+                                block.idx,
+                                round(block.first - start, 2),
+                                round(end - start, 2),
+                                block.retries,
+                            )
                         )
-                    )
-                    save_prefix(fp, slots, idx, hi - lo)
-                    done.add(idx)
+                        done.add(block.idx)
 
     with cf.ThreadPoolExecutor(min(jobs, count)) as pool:
-        jobs_list = [pool.submit(worker, i) for i in range(min(jobs, count - len(done)))]
+        jobs_list = [pool.submit(worker, i) for i in range(workers)]
         try:
             for future in cf.as_completed(jobs_list):
                 future.result()

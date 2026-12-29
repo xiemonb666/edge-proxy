@@ -49,10 +49,25 @@ def _limits():
             if controller in groups and ".." not in fields[2].split("/"):
                 groups[controller] = fields[2]
 
+    # A container may mount only a subtree of the hierarchy. mountinfo
+    # field 4 names the cgroup exposed at the mount point in field 5.
+    roots = {}
+    for line in _read("/proc/self/mountinfo").splitlines():
+        prefix, _, fs = line.partition(" - ")
+        if not fs.startswith(("cgroup ", "cgroup2 ")):
+            continue
+        fields = prefix.split()
+        if len(fields) >= 5:
+            roots[fields[4]] = re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), fields[3])
+
     def ancestors(controller, mount=""):
         base = CGROUP + mount
         yield base
-        for part in groups[controller].strip("/").split("/"):
+        path = groups[controller]
+        root = roots.get(base, "/").rstrip("/")
+        if root and (path == root or path.startswith(root + "/")):
+            path = path[len(root):]
+        for part in path.strip("/").split("/"):
             if part:
                 base += "/" + part
                 yield base
@@ -63,7 +78,7 @@ def _limits():
         if len(fields) == 2:
             cpus.append(tuple(map(_positive, fields)))
         memory.append(_positive(_read(path + "/memory.max")))
-    for mount in ("/cpu", "/cpu,cpuacct"):
+    for mount in ("/cpu", "/cpu,cpuacct", "/cpuacct,cpu"):
         for path in ancestors("cpu", mount):
             cpus.append((_positive(_read(path + "/cpu.cfs_quota_us")),
                          _positive(_read(path + "/cpu.cfs_period_us"))))
@@ -159,7 +174,136 @@ def _stock_or_managed(q, mtu):
                  or opts.get("memory_limit") in QUEUE_LIMITS))
 
 
+def _queues(nic):
+    rows = json.loads(sp.check_output(["tc", "-j", "-s", "qdisc", "show", "dev", nic], timeout=4))
+    root = next((q for q in rows if q.get("root")), {})
+    children = [q for q in rows if "parent" in q and q["kind"] not in {"clsact", "ingress"}]
+    return root, children
+
+
+def _managed_rate(root, children):
+    """Recognize just this application's TBF and child. Rates from tc are bytes/s."""
+    if not (root.get("kind") == "tbf" and root.get("handle") == "14:" and len(children) == 1):
+        return 0
+    c = children[0]
+    t = root.get("options") or {}
+    o = c.get("options") or {}
+    rate, frac = divmod(t.get("rate", 0), 125000)
+    if (frac or not 50 <= rate <= 2000 or not 163700 <= t.get("burst", 0) <= 163840
+            or t.get("lat", 80000) not in (79999, 80000, 80001)
+            or t.get("peakrate") or t.get("overhead", 0) or t.get("mpu", 0)
+            or c.get("parent") != "14:1" or c.get("handle") != "15:" or c.get("kind") != "fq_codel"
+            or o.get("target") not in (29999, 30000) or o.get("interval") not in (139999, 140000)
+            or o.get("limit") != 12000 or o.get("flows") != 1024 or o.get("quantum") != QUANTUM
+            or o.get("memory_limit") != 32 * MIB or not o.get("ecn")
+            or o.get("drop_batch", 64) != 64 or "ce_threshold" in o):
+        return 0
+    return int(rate)
+
+
+def _ordinary(nic, root, children):
+    mtu = _positive(_read("/sys/class/net/" + nic + "/mtu"), 1500)
+    if not root:
+        return False
+    if root.get("kind") == "mq":
+        return (root.get("handle") in {"0:", ":", "1:"} and bool(children)
+                and all(_stock_or_managed(c, mtu) for c in children))
+    return not children and _stock_or_managed(root, mtu)
+
+
+def queue_status(cfg):
+    nic = valid_device(cfg["interface"])
+    root, children = _queues(nic)
+    return {"configured_mbps": cfg.get("queue_mbps", 0),
+            "active_mbps": _managed_rate(root, children),
+            "root": root.get("kind", "unknown")}
+
+
+def _check_filters(nic, children):
+    # Replacing a root discards classifiers bound to it or its children.
+    # clsact/ingress hooks are independent of the transmit hierarchy.
+    parents = [["root"]]
+    for q in children:
+        if q.get("handle", "0:") not in {":", "0:"}:
+            parents.append(["parent", q["handle"]])
+    for parent in parents:
+        filters = sp.check_output(["tc", "-j", "filter", "show", "dev", nic, *parent], timeout=4)
+        if json.loads(filters):
+            raise RuntimeError("Preserving existing traffic classifiers")
+
+
+def _change(cfg, mbps):
+    nic = valid_device(cfg["interface"])
+    base = ["tc", "qdisc", "replace", "dev", nic]
+    if not mbps:
+        sp.run(["tc", "qdisc", "del", "dev", nic, "root"], check=True, timeout=4)
+        root, leaves = _queues(nic)
+        if root.get("kind") == "noqueue" and not leaves:
+            # Virtual Ethernet defaults to noqueue after removing the root.
+            # Restore finite queues on the previously managed interface.
+            link, = json.loads(sp.check_output(["ip", "-d", "-j", "link", "show", "dev", nic], timeout=4))
+            if link.get("num_tx_queues", 1) > 1:
+                sp.run([*base, "root", "handle", "1:", "mq"], check=True, timeout=4)
+                root, leaves = _queues(nic)
+                for child in leaves:
+                    if child["kind"] == "noqueue":
+                        sp.run([*base, "parent", child["parent"], "fq_codel"], check=True, timeout=4)
+            else:
+                sp.run([*base, "root", "fq_codel"], check=True, timeout=4)
+        _fair_queues(cfg)
+        if not _ordinary(nic, *_queues(nic)):
+            raise RuntimeError("Unable to restore standard queues")
+        return
+    sp.run([*base, "root", "handle", "14:", "tbf", "rate", f"{mbps}Mbit",
+            "burst", "160kb", "latency", "80ms"], check=True, timeout=4)
+    sp.run([*base, "parent", "14:1", "handle", "15:", "fq_codel", "limit", "12000",
+            "target", "30ms", "interval", "140ms", "quantum", str(QUANTUM),
+            "memory_limit", "32mb"], check=True, timeout=4)
+    if _managed_rate(*_queues(nic)) != mbps:
+        raise RuntimeError("Could not verify the shared transmit queue")
+
+
+def set_rate(cfg, mbps):
+    """Configure the aggregate egress budget only on an explicitly selected host."""
+    if type(mbps) is not int or (mbps != 0 and not 50 <= mbps <= 2000):
+        raise ValueError("Choose off or an integer between 50 and 2000 Mbps")
+    nic = valid_device(cfg["interface"])
+    root, children = _queues(nic)
+    before = _managed_rate(root, children)
+    if mbps == before:
+        return before
+    if not before and not _ordinary(nic, root, children):
+        raise RuntimeError("Preserving custom transmit queues")
+    if mbps and min(_physical_mib() or 256, _positive(cfg.get("memory_mib"), 1024)) < 768:
+        raise RuntimeError("Shared queue requires at least 768 MiB")
+    if any(q.get("backlog", 0) > 8192 for q in [root, *children]):
+        raise RuntimeError("Transmit queue busy. Retry later.")
+    _check_filters(nic, children)
+    try:
+        _change(cfg, mbps)
+    except BaseException:
+        current, leaves = _queues(nic)
+        if (current.get("kind") == "tbf" and current.get("handle") == "14:"
+                and (current.get("options") or {}).get("rate") == mbps * 125000):
+            _change(cfg, before)
+        elif before and _ordinary(nic, current, leaves):
+            _change(cfg, before)
+        raise
+    return before
+
+
 def apply(cfg):
+    rate = cfg.get("queue_mbps", 0)
+    if not rate:
+        return _fair_queues(cfg)
+    try:
+        set_rate(cfg, rate)
+    except (ValueError, RuntimeError, OSError, sp.SubprocessError) as exc:
+        # A missing kernel module must not prevent quota recovery or boot.
+        print(f"Shared transmit queue unavailable ({type(exc).__name__}). Check proxyctl queue.", file=sys.stderr)
+
+
+def _fair_queues(cfg):
     nic = valid_device(cfg["interface"])
     mtu = _positive(_read("/sys/class/net/" + nic + "/mtu"), 1500)
 

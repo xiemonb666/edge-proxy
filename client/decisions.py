@@ -48,6 +48,7 @@ DENY = (
 )
 LIMIT = 8192
 TIMEOUT = 4
+DIRECT_TTL = 1800
 SENSITIVE = re.compile(
     r"(?:^|[^a-z0-9])(?:login|logout|log[-_]?in|sign[-_]?(?:in|up|out)|accounts?|"
     r"auth\w*|oauth\d*|api\d*|sso|oidc|saml|identity|idp|sessions?|tokens?|keys?|"
@@ -200,6 +201,9 @@ def network_key(tag):
 
 class Cache:
     def __init__(self, path):
+        # Only track deadlines for the active network's approved hosts.
+        # SQLite remains authoritative for every decision.
+        self._deadlines = {}
         path = Path(path)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=1)
@@ -229,23 +233,39 @@ class Cache:
         return hashlib.blake2s(b"v3\0" + network + b"\0" + url.encode(), key=self.salt).digest()
 
     def invalidate_direct(self, keys):
+        keys = tuple(keys)
+        if not keys:
+            return
+        slots = ",".join("?" for _ in keys)
         with self.db:
-            self.db.executemany("DELETE FROM choices WHERE k=? AND direct=1", ((k,) for k in keys))
+            self.db.execute(f"DELETE FROM choices WHERE direct=1 AND k IN ({slots})", keys)
+        for k in keys:
+            self._deadlines.pop(k, None)
 
-    @staticmethod
-    def _valid(row, at):
+    def _valid(self, k, row, at, tick):
         if row and row[0] in (0, 1) and isinstance(row[1], int) and isinstance(row[2], int):
             direct, expires, errors = row
-            valid_errors = errors == 0 if direct else 1 <= errors <= 5
-            if valid_errors and at < expires <= at + (1800 if direct else 21600):
+            if not direct and 0 <= errors <= 5 and at < expires <= at + 21600:
                 return row
+            if direct and errors == 0:
+                # A wall-clock correction must never lengthen an observed lease.
+                # Keep the shorter deadline even after a miss, until replacement
+                # or invalidation. The supervisor also uses it to schedule refresh.
+                remaining = expires - at
+                deadline = tick + remaining if 0 < remaining <= DIRECT_TTL else tick
+                prior = self._deadlines.get(k)
+                if prior and prior[0] == expires:
+                    deadline = min(deadline, prior[1])
+                self._deadlines[k] = (expires, deadline)
+                if tick < deadline:
+                    return direct, min(expires, at + math.ceil(deadline - tick)), errors
         return None
 
     def get(self, k, at):
         row = self.db.execute(
             "SELECT direct, expires, errors FROM choices WHERE k=?", (k,)
         ).fetchone()
-        return self._valid(row, at)
+        return self._valid(k, row, at, time.monotonic())
 
     def get_many(self, keys, at):
         # One read transaction per supervisor tick, no stale in-memory copy.
@@ -256,28 +276,35 @@ class Cache:
         rows = self.db.execute(
             f"SELECT k, direct, expires, errors FROM choices WHERE k IN ({slots})", keys
         )
-        return {row[0]: self._valid(row[1:], at) for row in rows}
+        tick = time.monotonic()
+        return {row[0]: self._valid(row[0], row[1:], at, tick) for row in rows}
 
     def put(self, k, direct, reason, at):
-        prior = (
-            None
-            if direct
-            else self.db.execute("SELECT errors FROM choices WHERE k=?", (k,)).fetchone()
-        )
-        previous = prior[0] if prior and isinstance(prior[0], int) and 0 <= prior[0] <= 5 else 0
-        errors = 0 if direct else min(previous + 1, 5)
+        # Only consecutive temporary failures count towards exponential backoff.
+        errors = 0
         if direct:
-            ttl = 1800
+            ttl = DIRECT_TTL
+            deadline = time.monotonic() + ttl
         elif reason in ("mismatch", "blocked"):
             ttl = 21600
         elif reason == "slow":
             ttl = 3600
         else:
-            ttl = min(6 * 3600, 600 * 2 ** (errors - 1))
+            prior = self.db.execute(
+                "SELECT errors FROM choices WHERE k=? AND direct=0", (k,)
+            ).fetchone()
+            previous = prior[0] if prior and isinstance(prior[0], int) and 0 <= prior[0] <= 5 else 0
+            errors = min(previous + 1, 5)
+            ttl = 600 * 2 ** (errors - 1)
+        expires = int(at) + ttl
         with self.db:
             self.db.execute(
-                "REPLACE INTO choices VALUES (?,?,?,?)", (k, int(direct), int(at) + ttl, errors)
+                "REPLACE INTO choices VALUES (?,?,?,?)", (k, int(direct), expires, errors)
             )
+        if direct:
+            self._deadlines[k] = (expires, deadline)
+        else:
+            self._deadlines.pop(k, None)
         return ttl
 
     def close(self):
@@ -446,6 +473,8 @@ def measure(url, direct, proxy, cancel=None):
                 return False, "failure"
             a, b = [pool.submit(probe, port, host, path, ctx) for port in (direct, proxy)]
             pair = (a.result(), b.result())
+            if cancel is not None and cancel.is_set():
+                return False, "failure"
             if pair[0][0] is None:
                 return False, pair[0][1]
             if pair[1][0] is None:

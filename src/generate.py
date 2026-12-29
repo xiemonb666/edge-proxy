@@ -32,6 +32,7 @@ def validate(s):
         "download",
         "direct",
         "reject",
+        "pass",
         "match",
         "global",
         "anytls",
@@ -52,6 +53,14 @@ def validate(s):
     if (type(s["lanes"]) is not int or not 2 <= s["lanes"] <= 10
             or type(s["lane_mbps"]) is not int or not 1 <= s["lane_mbps"] <= 1000):
         raise ValueError("Choose 2 to 10 lanes and 1 to 1000 Mbps per lane")
+    pool = s.get("pool_mbps", 0)
+    count = s.get("pool_lanes", 0)
+    if (type(pool) is not int or type(count) is not int
+            or ((pool or count) and not (1 <= pool <= 1000 and 2 <= count <= s["lanes"]))):
+        raise ValueError("Invalid calibrated download pool")
+    rate = s.get("queue_mbps", 0)
+    if type(rate) is not int or (rate and not 50 <= rate <= 2000):
+        raise ValueError("Choose off or 50 to 2000 Mbps for the shared transmit queue")
     if "auto_lanes" in s and type(s["auto_lanes"]) is not bool:
         raise ValueError("Invalid automatic lane flag")
     if "memory_mib" in s and (type(s["memory_mib"]) is not int or s["memory_mib"] < 1):

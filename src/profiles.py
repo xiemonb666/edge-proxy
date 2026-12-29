@@ -67,6 +67,11 @@ BULK = [
     "download.pytorch.org",
     "release-assets.githubusercontent.com",
     "objects.githubusercontent.com",
+    "objects-origin.githubusercontent.com",
+    "github-registry-files.githubusercontent.com",
+    "pkg-containers.githubusercontent.com",
+    "github-cloud.githubusercontent.com",
+    "github-cloud.s3.amazonaws.com",
     "github-releases.githubusercontent.com",
     "codeload.github.com",
     "files.pythonhosted.org",
@@ -75,6 +80,9 @@ BULK = [
     "registry.npmjs.org",
     "registry-1.docker.io",
     "production.cloudflare.docker.com",
+    "production.cloudfront.docker.com",
+    "developer.download.nvidia.com",
+    "builds.dotnet.microsoft.com",
     "speed.cloudflare.com",
     # Payload origins. The video player, comments, docs and repository
     # pages stay on the ordinary low-latency group.
@@ -94,7 +102,9 @@ BULK = [
 ]
 
 
-def make(settings, lite=False, *, private=False, _legacy=False):
+def make(settings, lite=False, *, private=False, _legacy=False, _v132=False):
+    # Private compatibility flags only reconstruct previously trusted client templates.
+    classic = _legacy or _v132
     ip4, ip6, domain = settings["ipv4"], settings.get("ipv6", ""), settings["domain"]
     lanes = 2 if lite else int(settings["lanes"])
     down = 0 if lite else int(settings["lane_mbps"])
@@ -218,8 +228,9 @@ def make(settings, lite=False, *, private=False, _legacy=False):
     profile["proxy-providers"] = {
         "DLPool": {"type": "inline", "health-check": {"enable": False}, "payload": payload}
     }
-    # Do not impose a guessed path speed on automatic downloads. Each
-    # independent connection can open a lane. Single requests stay intact.
+    # Only an explicit path calibration can set the automatic pool's
+    # bandwidth. The mobile preset, interactive sessions and generic
+    # installations keep congestion control independent of this value.
     auto = "Parallel" if lite else "On demand"
     if not lite:
         profile["proxy-providers"]["AutoPool"] = {
@@ -227,6 +238,16 @@ def make(settings, lite=False, *, private=False, _legacy=False):
             "health-check": {"enable": False},
             "payload": [{**entry, "name": f"Flow {i + 1} · Dual"} for i in range(lanes)],
         }
+        if not classic and settings.get("pool_mbps"):
+            pool = profile["proxy-providers"]["AutoPool"]["payload"]
+            del pool[settings["pool_lanes"]:]
+            for flow in pool:
+                flow["down"] = f'{settings["pool_mbps"]} Mbps'
+        if ip6 and not classic:
+            # Distribute new sessions across the two preferred families. Either
+            # family can carry every connection when the other one is unavailable.
+            for i, lane in enumerate(profile["proxy-providers"]["AutoPool"]["payload"]):
+                lane["ip-version"] = "ipv6-prefer" if i % 2 else "ipv4-prefer"
     # Test the selected path more often than we rank all candidates. This
     # allows fallback even if the inner latency selector caches a stale lane.
     test = {
@@ -252,6 +273,9 @@ def make(settings, lite=False, *, private=False, _legacy=False):
             ],
         }
 
+        if not classic:
+            profile["proxy-providers"]["Standby"]["health-check"]["interval"] = 24
+
     def fallback(name, primary):
         group = {"name": name, "type": "fallback", "proxies": [primary], **test}
         if _legacy:
@@ -259,6 +283,10 @@ def make(settings, lite=False, *, private=False, _legacy=False):
             group["proxies"].extend([backup, a4])
         else:
             group["use"] = ["Standby"]
+            if not classic:
+                # Only the active primary is on this short cycle. Healthy
+                # requests do not wait for a probe or open a second path.
+                group.update(interval=5, timeout=2200)
         return group
 
     grp.append({"name": "Gateway", "type": "select", "proxies": ["Auto"] + browse})
@@ -268,7 +296,10 @@ def make(settings, lite=False, *, private=False, _legacy=False):
             "name": "Low latency",
             "type": "url-test",
             "tolerance": 15,
-            "proxies": ["AnyTLS · Dual", h6, h4],
+            # Leave TCP fallback to Auto, where both backup paths have
+            # independent health. Avoid picking an idle TCP session for a
+            # long-lived interactive request on a loaded access link.
+            "proxies": ["AnyTLS · Dual", h6, h4] if classic else [h4, h6],
             **test,
             "interval": 90,
         }
@@ -483,16 +514,18 @@ def native(settings, data, tun=True, *, dual_stack=True):
             ),
             dict(
                 type="https",
-                tag="cn-backup",
-                server="doh.pub",
-                domain_resolver=dict(server="local-dns", strategy="prefer_ipv4"),
-                tls=dict(enabled=True, server_name="doh.pub"),
-            ),
-            dict(
-                type="https",
                 tag="cn-reserve",
                 server="223.6.6.6",
                 tls=dict(enabled=True, server_name="dns.alidns.com"),
+            ),
+            # Resolve DNSPod's hostname over the reserve DoH endpoint so
+            # a cold start can still race DNSPod when 223.5.5.5 is down.
+            dict(
+                type="https",
+                tag="cn-backup",
+                server="doh.pub",
+                domain_resolver=dict(server="cn-reserve", strategy="prefer_ipv4"),
+                tls=dict(enabled=True, server_name="doh.pub"),
             ),
             dict(
                 type="https",

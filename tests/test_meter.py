@@ -245,6 +245,35 @@ class MeterTest(unittest.TestCase):
         self.present = True
         self.assertEqual(m.initialize(self.cfg)["last"], self.record["grants"])
 
+    def test_rejected_recovery_does_not_spend_a_new_grant_per_attempt(self):
+        self.save(sealed=self.record["last"])
+        self.present = True
+
+        def reject(text, check=False):
+            if not check:
+                raise OSError("rejected")
+
+        for attempt in range(3):
+            with patch.object(m, "nft", reject), self.assertRaises(OSError):
+                m.initialize(self.cfg)
+            self.assertEqual(m.load(self.path)["grants"], self.record["grants"])
+        recovered = m.initialize(self.cfg)
+        self.assertEqual(recovered["last"], self.record["grants"])
+        self.assertEqual(recovered["grants"], recovered["last"])
+        self.assertTrue(m.needs_credit({**recovered["last"], "grants": recovered["grants"]},
+                                       recovered["caps"]))
+
+    def test_stale_durable_state_never_replaces_a_higher_kernel_grant(self):
+        self.save()
+        self.present = True
+        self.live["grants"] = dict(self.record["grants"])
+        self.live["grants"]["client"] += 4096
+        self.live["client"] = self.record["grants"]["client"] + 2048
+        with self.assertRaises(RuntimeError):
+            m.initialize(self.cfg)
+        self.assertEqual(m.load(self.path), self.record)
+        self.assertFalse(self.nft_calls)
+
     def test_disk_failure_never_increases_kernel_grant(self):
         with patch.object(m, "put", side_effect=OSError), self.assertRaises(OSError):
             m.reserve(self.cfg, self.record, self.used)

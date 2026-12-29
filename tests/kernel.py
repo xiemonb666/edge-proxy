@@ -56,6 +56,15 @@ def scheduler():
         and qdisc.count("memory_limit 8Mb") == 2
     )
     print("PASS dual-queue scheduling with a simulated kernel-assigned root handle")
+    cfg = dict(interface=dev, memory_mib=1024)
+    with patch.object(network, "_physical_mib", return_value=1024):
+        for previous, rate in [(0, 900), (900, 900), (900, 960), (960, 0)]:
+            assert network.set_rate(cfg, rate) == previous
+            assert network.queue_status(cfg)["active_mbps"] == rate
+        restored = read(["tc", "qdisc", "show", "dev", dev], text=True)
+        assert "mq 1: root" in restored and restored.count("memory_limit 8Mb") == 2
+        print("PASS pacing, idempotent reapply, rate change and restoration of two queues")
+
 
 
 def send(family, n, should_pass, port=49001):
@@ -166,6 +175,15 @@ def run():
         assert m.counters()["client"] == st["grants"]["client"]
         assert recovered["last"]["client"] >= old["client"]
         print("PASS atomic top-up, conservative recovery after simulated kernel-state loss")
+        put(m.LEDGER, dump({**recovered, "pending": True}))
+        retry = m.initialize(cfg)
+        assert m.counters()["grants"] == retry["last"] == recovered["grants"]
+        assert m.needs_credit(m.counters(), retry["caps"])
+        recovered = m.reserve(cfg, retry, m.adjusted(m.counters()))
+        assert m.counters()["grants"] == recovered["grants"]
+        assert m.counters()["client"] == retry["last"]["client"]
+        print("PASS one conservative grant on repeated rebuild and verified live top-up")
+
         put(m.LEDGER, dump({**recovered, "month": "2001-01"}))
         assert m.initialize(cfg)["month"] == m.month()
         assert m.counters()["client"] == 0

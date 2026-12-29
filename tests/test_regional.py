@@ -115,7 +115,8 @@ class Regional(unittest.TestCase):
                     self.assertEqual(nodes[second]["ip-version"], "ipv6-prefer" if ipv6 else "dual")
                     self.assertEqual(nodes["AnyTLS · IPv4"]["server"], CFG["ipv4"])
                     low = next(g for g in p["proxy-groups"] if g["name"] == "Low latency")
-                    self.assertEqual(low["proxies"][0], "AnyTLS · Dual")
+                    self.assertEqual(low["proxies"], ["Hysteria 2 · IPv4 优先", "Hysteria 2 · IPv6 优先"]
+                                     if ipv6 else ["Hysteria 2 · IPv4"])
                     if ipv6:
                         self.assertNotIn(second, low["proxies"])
                     for label in (second, "AnyTLS · IPv4", "AnyTLS · Dual"):
@@ -129,12 +130,12 @@ class Regional(unittest.TestCase):
                     p = make({**CFG, "ipv6": ipv6}, lite=lite, private=private)
                     groups = {g["name"]: g for g in p["proxy-groups"] if "url" in g}
                     self.assertEqual({k: g["interval"] for k, g in groups.items()}, {
-                        "Auto": 12, "Low latency": 90, "Adaptive transfer": 12,
+                        "Auto": 5, "Low latency": 90, "Adaptive transfer": 5,
                     })
                     self.assertEqual(groups["Auto"]["proxies"][0], "Low latency")
                     for group in groups.values():
                         self.assertIs(group["lazy"], True)
-                        self.assertEqual(group["timeout"], 2700)
+                        self.assertEqual(group["timeout"], 2200 if group["type"] == "fallback" else 2700)
                         self.assertEqual(group["max-failed-times"], 2)
                         self.assertEqual(group["expected-status"], 204)
                         self.assertEqual(group["url"], "https://www.gstatic.com/generate_204")
@@ -142,7 +143,7 @@ class Regional(unittest.TestCase):
                         expected = {"enable": False}
                         if name == "Standby":
                             expected = {"enable": True, "url": groups["Auto"]["url"], "expected-status": 204,
-                                        "interval": 12, "timeout": 2700, "lazy": True}
+                                        "interval": 24, "timeout": 2700, "lazy": True}
                         self.assertEqual(pool["health-check"], expected)
                     self.assertIs(p["unified-delay"], False)
 
@@ -172,10 +173,11 @@ class Regional(unittest.TestCase):
                     primary = "Parallel" if lite else "On demand"
                     pool = p["proxy-providers"][g[primary]["use"][0]]
                     self.assertEqual(len(pool["payload"]), 2 if lite else v["lanes"])
-                    for node in pool["payload"]:
+                    for i, node in enumerate(pool["payload"]):
                         self.assertNotIn("down", node)
                         self.assertEqual(node["type"], "hysteria2")
-                        self.assertEqual(node["ip-version"], "dual")
+                        expected = "dual" if lite or not v["ipv6"] else ("ipv6-prefer" if i % 2 else "ipv4-prefer")
+                        self.assertEqual(node["ip-version"], expected)
                     self.assertEqual(nodes["DL · Gentle 3 Mbps"]["down"], "3 Mbps")
                     self.assertEqual(g["Parallel"]["use"], ["DLPool"])
                     self.assertNotIn("url", g["Parallel"])
@@ -202,7 +204,7 @@ class Regional(unittest.TestCase):
             self.assertTrue(dns["rules"][1]["remove_client_subnet"])
             backup = next(s for s in dns["servers"] if s["tag"] == "cn-backup")
             self.assertEqual(backup["server"], "doh.pub")
-            self.assertEqual(backup["domain_resolver"]["server"], "local-dns")
+            self.assertEqual(backup["domain_resolver"]["server"], "cn-reserve")
             self.assertNotIn("120.53.53.53", json.dumps(p))
 
 

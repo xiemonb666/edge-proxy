@@ -42,6 +42,8 @@ class PoolTest(unittest.TestCase):
             (False, False, {}),
             (False, False, dict(lanes=2, lane_mbps=1, ipv6="")),
             (False, True, dict(lanes=10, lane_mbps=1000)),
+            (False, False, dict(lanes=6, pool_lanes=3, pool_mbps=300)),
+            (False, True, dict(lanes=4, pool_lanes=2, pool_mbps=70, ipv6="")),
         ):
             with self.subTest(lite=lite, private=private, changes=changes):
                 raw = render(make({**self.settings, **changes}, lite=lite, private=private))

@@ -27,9 +27,9 @@ internal static class EdgeConsole
     // This fixed list is the only source of command text. Keep shortcuts stable.
     private static readonly Tool[] Tools = {
         new Tool("打开管理面板.cmd", "打开管理面板", "管理面板", "查看服务器状态、流量用量与维护选项", "设备与订阅"),
-        new Tool("手机扫码导入.cmd", "手机扫码导入", "扫码导入", "在手机或平板上扫码添加配置"),
-        new Tool("查看订阅链接.cmd", "查看订阅链接", "订阅链接", "私密内容，请勿录屏或分享"),
-        new Tool("检查ChatGPT证书.cmd", "检查 ChatGPT 证书", "证书检查", "通过本机代理检查 TLS 连接", "本机工具"),
+        new Tool("手机扫码导入.cmd", "手机扫码导入", "扫码导入", "为手机或平板显示订阅二维码"),
+        new Tool("查看订阅链接.cmd", "查看订阅链接", "订阅链接", "确认后显示私人链接，请勿分享"),
+        new Tool("检查ChatGPT证书.cmd", "检查 ChatGPT 证书", "证书检查", "通过本机代理验证站点证书", "本机工具"),
         new Tool("可选智能分流.cmd", "可选智能分流", "智能分流", "为指定的公开资源按需比速"),
         new Tool("下载公开模型.cmd", "下载公开模型", "公开模型", "下载 Hugging Face 模型文件", "公开下载"),
         new Tool("下载公开数据集.cmd", "下载公开数据集", "公开数据集", "下载 Hugging Face 数据文件"),
@@ -52,14 +52,25 @@ internal static class EdgeConsole
         return value.Substring(0, i);
     }
 
+    private static bool MenuFits(int width, int height)
+    {
+        return width >= 20 && height >= 3;
+    }
+
     private static string[] Frame(int width, int height, int selected, bool confirm)
     {
-        int columns = Math.Max(1, width - 1); // Leave the terminal's wrap column unused.
+        if (width < 2 || height < 1) return new string[0];
+        int columns = width - 1; // Leave the terminal's wrap column unused.
+        if (!MenuFits(width, height))
+            return new[] { columns >= 17 ? "请放大窗口 Q 退出" : columns >= 13 ? "请放大 Q 退出" :
+                           columns >= 10 ? "放大窗口 Q" : columns >= 5 ? "Q退出" : "Q" };
         bool spacious = columns >= 62;
         bool groups = height >= 19;
         var rows = new List<string>();
-        rows.Add(columns >= 28 ? "  Edge Proxy  /  本地控制台" : "  Edge Proxy");
-        if (height >= 21 && columns >= 36) rows.Add("  启动菜单不会联网，请选择工具。");
+        // Even a three-line window must show the selected tool, warning and action.
+        if (height > 3 || !confirm)
+            rows.Add(columns >= 28 ? "  Edge Proxy  /  本地控制台" : "  Edge Proxy");
+        if (height >= 21 && columns >= 36) rows.Add("  菜单离线可用，部分工具需要联网。");
         int visible = Math.Min(Tools.Length, Math.Max(1, height - 3));
         int first = Math.Min(Tools.Length - visible, Math.Max(0, selected - visible / 2));
         for (int i = first; i < first + visible; i++)
@@ -78,8 +89,7 @@ internal static class EdgeConsole
         if (rows.Count + 3 <= height) rows.Add("");
         if (confirm)
         {
-            if (rows.Count + 2 <= height)
-                rows.Add(columns >= 40 ? "  即将显示私人订阅，请先停止共享屏幕。" : "  请先停止屏幕共享");
+            rows.Add(columns >= 40 ? "  将显示私人订阅链接，请先停止屏幕共享。" : "  请先停止屏幕共享");
             rows.Add(columns >= 28 ? "  Enter 显示    Esc 返回" : "Enter 显示 Esc 返回");
         }
         else
@@ -94,10 +104,15 @@ internal static class EdgeConsole
 
     private enum Action { Stay, Open, Quit, Wait }
 
-    private static Action Navigate(ConsoleKeyInfo input, ref int selected, ref bool confirm)
+    private static Action Navigate(ConsoleKeyInfo input, ref int selected, ref bool confirm, bool enabled = true)
     {
         ConsoleKey key = input.Key;
         if (key == ConsoleKey.Q || input.KeyChar == '0' || input.KeyChar == '\x03') return Action.Quit;
+        if (!enabled)
+        {
+            confirm = false;
+            return key == ConsoleKey.Escape ? Action.Quit : Action.Stay;
+        }
         if (confirm)
         {
             if (key == ConsoleKey.Escape) confirm = false;
@@ -152,19 +167,14 @@ internal static class EdgeConsole
     [DllImport("kernel32.dll")] private static extern bool SetConsoleCP(uint cp);
     [DllImport("kernel32.dll")] private static extern bool SetConsoleOutputCP(uint cp);
 
-    private static int Run(int selected)
+    // Return a single user-facing error after the child's console modes are restored.
+    private static string Run(int selected)
     {
         string folder = AppDomain.CurrentDomain.BaseDirectory;
         if (folder.StartsWith(@"\\", StringComparison.Ordinal))
-        {
-            Console.WriteLine("请将完整工具包放到本机目录后再打开。");
-            return 1;
-        }
+            return "请将完整工具包放到本机目录后再打开。";
         if (!File.Exists(Path.Combine(folder, Tools[selected].FileName)))
-        {
-            Console.WriteLine("未找到同目录的 " + Tools[selected].FileName + "，请恢复完整工具包。");
-            return 1;
-        }
+            return "未找到同目录的 " + Tools[selected].FileName + "，请恢复完整工具包。";
         IntPtr input = GetStdHandle(-10), output = GetStdHandle(-11);
         uint inMode, outMode, cp = GetConsoleCP(), outCP = GetConsoleOutputCP();
         bool gotIn = GetConsoleMode(input, out inMode), gotOut = GetConsoleMode(output, out outMode);
@@ -173,13 +183,17 @@ internal static class EdgeConsole
             using (Process process = Process.Start(Command(selected, folder)))
             {
                 process.WaitForExit();
-                return process.ExitCode;
+                return process.ExitCode == 0 ? null :
+                    "工具未完成（退出代码 " + process.ExitCode + "），请查看上方提示。";
             }
         }
         catch (Win32Exception)
         {
-            Console.WriteLine("无法启动工具，请检查工具包的运行权限。");
-            return 1;
+            return "无法启动工具，请检查工具包的路径和运行权限。";
+        }
+        catch (InvalidOperationException)
+        {
+            return "无法取得工具的运行结果。请检查工具窗口是否仍在运行。";
         }
         finally
         {
@@ -191,20 +205,47 @@ internal static class EdgeConsole
         }
     }
 
-    private static void Paint(string[] frame, string[] previous, int width, int height,
-                              ConsoleColor normal, bool color)
+    private static string RowUpdate(string line, string old, int columns, bool repaint)
     {
-        int rows = Math.Min(Math.Max(frame.Length, previous.Length), height);
+        if (!repaint)
+        {
+            if (line == old) return "";
+            // Selection moves only change the arrow and the highlighted number.
+            if (line.Length >= 3 && old.Length == line.Length && (line[0] == '>' || old[0] == '>') &&
+                string.CompareOrdinal(line, 1, old, 1, line.Length - 1) == 0)
+                return line.Substring(0, 3);
+        }
+        int occupied = repaint ? columns : Math.Min(columns, Cells(old));
+        return line + new string(' ', Math.Max(0, occupied - Cells(line)));
+    }
+
+    private static void Paint(string[] frame, string[] previous, int width, int height,
+                              ConsoleColor normal, bool color, bool repaint)
+    {
+        if (width < 2 || height < 1) return;
+        int oldRows = previous.Length;
+        if (repaint)
+            foreach (string row in previous) oldRows += Cells(row) / width; // Wrapped during resize.
+        int rows = Math.Min(Math.Max(frame.Length, oldRows), height);
         for (int i = 0; i < rows; i++)
         {
             string line = i < frame.Length ? frame[i] : "";
             string old = i < previous.Length ? previous[i] : "";
-            if (line == old) continue;
+            string update = RowUpdate(line, old, width - 1, repaint);
+            if (update.Length == 0) continue;
             Console.SetCursorPosition(0, i);
-            if (color) Console.ForegroundColor = line.StartsWith("> ", StringComparison.Ordinal)
-                ? ConsoleColor.Yellow : (i == 0 ? ConsoleColor.Cyan : normal);
-            int padding = Math.Min(Cells(old), width - 1) - Cells(line);
-            Console.Write(line + new string(' ', Math.Max(0, padding)));
+            if (color && line.StartsWith("> ", StringComparison.Ordinal))
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write(update.Substring(0, 3));
+                Console.ForegroundColor = normal;
+                if (update.Length > 3) Console.Write(update.Substring(3));
+            }
+            else
+            {
+                if (color) Console.ForegroundColor = i == 0 ? ConsoleColor.Cyan : normal;
+                Console.Write(update);
+            }
         }
         if (color) Console.ForegroundColor = normal;
     }
@@ -213,15 +254,22 @@ internal static class EdgeConsole
     {
         Console.Clear();
         Console.CursorVisible = true;
-        Console.TreatControlCAsInput = false;
-        int code = Run(selected);
-        Console.TreatControlCAsInput = true;
-        Console.ForegroundColor = normal;
-        Console.BackgroundColor = background;
-        Console.CursorVisible = true;
+        string error;
+        try
+        {
+            Console.TreatControlCAsInput = false;
+            error = Run(selected);
+        }
+        finally
+        {
+            Console.TreatControlCAsInput = true;
+            Console.ForegroundColor = normal;
+            Console.BackgroundColor = background;
+            Console.CursorVisible = true;
+        }
         Console.WriteLine();
-        if (code != 0) Console.WriteLine("工具未正常完成，请检查上方提示。");
-        if (selected == PrivateLink) Console.WriteLine("订阅链接仅供本人使用，请勿分享或截图。");
+        if (error != null) Console.WriteLine(error);
+        else if (selected == PrivateLink) Console.WriteLine("订阅链接仅供本人使用，请勿分享或截图。");
         Console.WriteLine("Enter / Esc 返回菜单    Q 退出");
         Action next;
         do { next = AfterTool(Console.ReadKey(true)); } while (next == Action.Wait);
@@ -251,24 +299,26 @@ internal static class EdgeConsole
             for (;;)
             {
                 int w = Console.WindowWidth, h = Console.WindowHeight;
-                if (w < 2 || h < 3) { Thread.Sleep(100); continue; }
+                bool enabled = MenuFits(w, h);
+                if (!enabled) confirm = false;
                 string[] frame = Frame(w, h, selected, confirm);
-                // Resize can reflow lines. Invalidate only the visible menu area.
-                if (previous.Length > 0 && (w != lastWidth || h != lastHeight))
+                bool repaint = lastWidth != 0 && (w != lastWidth || h != lastHeight);
+                try { Paint(frame, previous, w, h, normal, color, repaint); }
+                catch (ArgumentOutOfRangeException)
                 {
-                    previous = new string[Math.Min(h, Math.Max(previous.Length, frame.Length))];
-                    string dirty = new string(' ', w - 1);
-                    for (int i = 0; i < previous.Length; i++) previous[i] = dirty;
+                    // Window changed mid-paint. Keep the old extent so stale text gets erased.
+                    lastWidth = -1;
+                    if (frame.Length > previous.Length) previous = frame;
+                    continue;
                 }
-                try { Paint(frame, previous, w, h, normal, color); }
-                catch (ArgumentOutOfRangeException) { previous = new string[0]; continue; }
                 lastWidth = w;
                 lastHeight = h;
                 previous = frame;
                 while (!Console.KeyAvailable && w == Console.WindowWidth && h == Console.WindowHeight)
                     Thread.Sleep(40);
                 if (!Console.KeyAvailable) continue;
-                Action step = Navigate(Console.ReadKey(true), ref selected, ref confirm);
+                Action step = Navigate(Console.ReadKey(true), ref selected, ref confirm,
+                                       enabled && w == Console.WindowWidth && h == Console.WindowHeight);
                 if (step == Action.Quit) { Console.Clear(); return 0; }
                 if (step != Action.Open) continue;
                 if (!ShowTool(selected, normal, background)) return 0;
@@ -323,8 +373,8 @@ internal static class EdgeConsole
                 action = Navigate(Key(ConsoleKey.Enter), ref selected, ref confirm);
             }
             Require(action == Action.Open && !confirm);
-            foreach (int width in new[] { 20, 24, 36, 50, 63, 80, 120 })
-            foreach (int height in new[] { 5, 10, 12, 18, 19, 20, 21, 25 })
+            foreach (int width in new[] { 20, 24, 25, 29, 32, 37, 41, 55, 63, 80, 120 })
+            for (int height = 3; height <= 25; height++)
             {
                 string[] frame = Frame(width, height, i, i == PrivateLink);
                 int markers = 0;
@@ -334,6 +384,12 @@ internal static class EdgeConsole
                     Require(Cells(line) < width);
                 }
                 Require(markers == 1 && frame.Length <= height);
+                if (i == PrivateLink)
+                {
+                    Require(frame[frame.Length - 2].Contains("停止屏幕共享"));
+                    Require(frame[frame.Length - 1].Contains("Enter 显示") &&
+                            frame[frame.Length - 1].Contains("Esc 返回"));
+                }
             }
         }
         Require(Navigate(Key(ConsoleKey.DownArrow), ref selected, ref confirm) == Action.Stay && selected == 0);
@@ -343,6 +399,42 @@ internal static class EdgeConsole
         Require(AfterTool(Key(ConsoleKey.Escape)) == Action.Stay);
         Require(AfterTool(Key(ConsoleKey.Q)) == Action.Quit);
         Require(AfterTool(Key(ConsoleKey.Spacebar)) == Action.Wait);
+
+        // Tiny windows still accept quit, never a blind launch or private confirmation.
+        for (int width = 1; width <= 20; width++)
+        for (int height = 1; height <= 3; height++)
+        {
+            if (MenuFits(width, height)) continue;
+            string[] small = Frame(width, height, PrivateLink, true);
+            Require(width == 1 ? small.Length == 0 :
+                small.Length == 1 && Cells(small[0]) < width && small[0].Contains("Q"));
+        }
+        selected = PrivateLink;
+        confirm = true;
+        Require(Navigate(Key(ConsoleKey.Enter), ref selected, ref confirm, false) == Action.Stay && !confirm);
+        Require(Navigate(Key(ConsoleKey.D1, '1'), ref selected, ref confirm, false) == Action.Stay &&
+                selected == PrivateLink);
+        Require(Navigate(Key(ConsoleKey.Q), ref selected, ref confirm, false) == Action.Quit);
+        Require(Navigate(Key(ConsoleKey.Escape), ref selected, ref confirm, false) == Action.Quit);
+
+        // A normal move updates just two prefixes, including wraparound from 8 to 1.
+        for (int i = 0; i < Tools.Length; i++)
+        {
+            string[] before = Frame(80, 25, i, false);
+            string[] after = Frame(80, 25, (i + 1) % Tools.Length, false);
+            int writes = 0;
+            for (int row = 0; row < after.Length; row++)
+            {
+                string update = RowUpdate(after[row], before[row], 79, false);
+                if (update.Length == 0) continue;
+                Require(update.Length == 3 && update + before[row].Substring(3) == after[row]);
+                writes++;
+            }
+            Require(writes == 2);
+        }
+        Require(RowUpdate("短", "原文字", 19, false) == "短    ");
+        Require(RowUpdate("", "旧行", 19, false) == "    ");
+        Require(Cells(RowUpdate("重绘", "重绘", 19, true)) == 19);
     }
 
     private static int Main(string[] args)

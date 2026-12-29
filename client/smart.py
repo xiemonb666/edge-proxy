@@ -89,7 +89,19 @@ def _inline_routes(src, gw):
         # Provider names only select a local template. Verify the complete
         # provider bodies, including the shared TCP check and both targets.
         legacy_pool = "Standby" not in src["proxy-providers"]
-        expected = make(settings, lite=down is None, _legacy=legacy_pool)
+        standby = src["proxy-providers"].get("Standby", {})
+        cached = (isinstance(standby, dict) and isinstance(standby.get("health-check"), dict)
+                  and standby["health-check"].get("interval") == 12)
+        if down and not legacy_pool and not cached:
+            flows = src["proxy-providers"]["AutoPool"]["payload"]
+            if not isinstance(flows, list) or not 2 <= len(flows) <= len(lanes):
+                raise ValueError
+            speed = flows[0].get("down")
+            if speed is not None:
+                if not re.fullmatch(r"(?:[1-9][0-9]{0,2}|1000) Mbps", speed):
+                    raise ValueError
+                settings.update(pool_lanes=len(flows), pool_mbps=int(speed.split()[0]))
+        expected = make(settings, lite=down is None, _legacy=legacy_pool, _v132=cached)
         payload = [node for p in expected["proxy-providers"].values() for node in p["payload"]]
         for node in expected["proxies"] + payload:
             node["password"] = passwords[node["type"]]
@@ -129,6 +141,8 @@ def _inline_routes(src, gw):
 
 
 def _check_legacy(nodes, groups):
+    from graphlib import CycleError, TopologicalSorter
+
     # Older profiles list the individual lanes. Do not treat a missing
     # provider as permission to load other group sources or dialer hooks.
     node_keys = {
@@ -153,14 +167,47 @@ def _check_legacy(nodes, groups):
                 or not ech["config"]
             ):
                 raise ValueError("Unexpected legacy ECH options")
-    if any(
-        group.keys() - group_keys
-        or not isinstance(group.get("proxies"), list)
-        or not group["proxies"]
-        or "DIRECT" in group["proxies"]
-        for group in groups
-    ):
-        raise ValueError("Unexpected legacy proxy group")
+    names = set()
+    for item in nodes + groups:
+        name = item.get("name")
+        if (
+            not isinstance(name, str) or not name.strip() or name in names
+            or name.upper() in ("DIRECT", "REJECT", "PASS", "GLOBAL")
+        ):
+            raise ValueError("Invalid or duplicate legacy proxy name")
+        names.add(name)
+    edges, primary, referenced = {}, {}, set()
+    for group in groups:
+        refs = group.get("proxies")
+        if (
+            group.keys() - group_keys
+            or group.get("type") not in ("select", "fallback", "url-test", "load-balance")
+            or not isinstance(refs, list) or not refs
+            or any(not isinstance(key, str) or key not in names for key in refs)
+            or len(set(refs)) != len(refs)
+        ):
+            raise ValueError("Unexpected legacy proxy group")
+        edges[group["name"]] = refs
+        primary[group["name"]] = refs[:1] if group["type"] in ("select", "fallback") else refs
+        referenced.update(refs)
+
+    # Both historical layouts have two roots. Check every branch for cycles,
+    # including dormant manual choices, before expanding the primary paths.
+    gateway = groups[0]["name"]
+    if gateway == "Download" or "Download" not in edges or names - referenced != {gateway, "Download"}:
+        raise ValueError("Unexpected legacy route roots")
+    try:
+        order = tuple(TopologicalSorter(edges).static_order())
+    except CycleError:
+        raise ValueError("Cyclic legacy proxy group") from None
+    # v1.1 selected Parallel directly. Later explicit profiles selected an
+    # adaptive session. Both shared TCP backups with browsing, never primaries.
+    owner = {gateway: gateway, "Download": "Download"}
+    for name in reversed(order):
+        if name in owner:
+            for target in primary.get(name, ()):
+                if owner.setdefault(target, owner[name]) != owner[name]:
+                    raise ValueError("Overlapping legacy primary routes")
 
 
 def plan(src, urls, listen, interface):
@@ -222,6 +269,10 @@ def plan(src, urls, listen, interface):
         cfg.update(_inline_routes(src, gw))
     else:
         _check_legacy(cfg["proxies"], selectors)
+    routes = cfg["proxies"] + cfg["proxy-groups"]
+    occupied = {route["name"] for route in routes}
+    if len(occupied) != len(routes):
+        raise ValueError("Duplicate proxy or group name")
     if interface:
         cfg["interface-name"] = interface
     direct, via, controller = port(), port(), port()
@@ -250,9 +301,14 @@ def plan(src, urls, listen, interface):
         h, _ = approved(url)
         if any(h == domain or h.endswith("." + domain) for domain in protected):
             raise ValueError("Cannot calibrate a gateway, protected service or explicit route")
-        tag = "opt-" + hashlib.sha256(h.encode()).hexdigest()[:12]
         if h in groups:
             raise ValueError("Use one public check object per hostname")
+        base = "opt-" + hashlib.sha256(h.encode()).hexdigest()[:12]
+        tag, suffix = base, 2
+        while tag in occupied:
+            tag = f"{base}-{suffix}"
+            suffix += 1
+        occupied.add(tag)
         groups[h] = tag
         cfg["proxy-groups"].append({"name": tag, "type": "select", "proxies": [gw, "DIRECT"]})
     if not 1 <= len(groups) <= 16:
@@ -444,7 +500,7 @@ class SelectorError(RuntimeError):
     """A controller request failed, possibly after applying the change."""
 
 
-def _hold_gateway(proc, active, choose):
+def _hold_gateway(proc, active, choose, cache, stale):
     """Stop calibration for this run. Keep forwarding even if rollback fails."""
     with contextlib.suppress(OSError):
         print(
@@ -458,7 +514,13 @@ def _hold_gateway(proc, active, choose):
             for h in active:
                 with contextlib.suppress(SelectorError):
                     choose(h, False)
-            if all(state is False for state in active.values()):
+            # A transient write lock can outlast the controller outage. Keep
+            # retrying the deletion even after every selector is back on the gateway.
+            if stale:
+                with contextlib.suppress(sqlite3.DatabaseError):
+                    cache.invalidate_direct(stale)
+                    stale = ()
+            if not stale and all(state is False for state in active.values()):
                 retry_at = None
                 with contextlib.suppress(OSError):
                     print(
@@ -509,6 +571,7 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
     if net is None:
         print("No usable network identity. Keeping the original rules.", flush=True)
     current = keys(net)
+    switching = ()
     recent = {}
     printed = set()
     next_check = time.monotonic() + CHECK_INTERVAL
@@ -536,18 +599,22 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
                 if ready or time.monotonic() >= next_check:
                     # Recheck before publishing a result, even inside the 10 s poll interval.
                     new = network_key(scope)
+                    next_check = time.monotonic() + CHECK_INTERVAL
                     if net != new:
                         if pending:
                             pending[1].set()
+                        # Remember both sides even if the very first rollback
+                        # loses its acknowledgement or SQLite is busy.
+                        incoming = keys(new)
+                        switching = (*current.values(), *incoming.values())
                         for h in groups:
                             choose(h, False)
-                        old, net, current = current, new, keys(new)
-                        cache.invalidate_direct([*old.values(), *current.values()])
+                        cache.invalidate_direct(switching)
+                        net, current, switching = new, incoming, ()
                         recent.clear()
                         printed.clear()
                         list(_events(activity))
                         list(_events(failures))
-                    next_check = time.monotonic() + CHECK_INTERVAL
                 now = int(time.time())
                 tick = time.monotonic()
                 drain_failures(now)
@@ -563,6 +630,8 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
                             # A failed probe must not stop the local forwarding process.
                             yes, why = False, "failure"
                         drain_failures(now)
+                        if time.monotonic() >= next_check:
+                            continue
                         if not cancel.is_set():
                             yes = yes is True and why == "fast"
                             ttl = cache.put(current[h], yes, why, now)
@@ -578,6 +647,9 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
                     if hits is not None and hit and hit[0] and not active[h]:
                         # A prior controller update may have stalled since the batch read.
                         hit = cache.get(key, int(time.time()))
+                    # A slow batch must yield to the network check, including in --once.
+                    if time.monotonic() >= next_check:
+                        break
                     # Expiry applies even during a slow recheck. A dial failure can
                     # still veto that job after the selector has already reverted.
                     choose(h, bool(hit and hit[0]))
@@ -591,25 +663,32 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
                         if len(seen) < 2 or tick - seen[0] > ACTIVE_WINDOW:
                             continue
                     missing = True
-                    if pending is None and tick >= next_probe:
+                    if pending is None and next_probe <= time.monotonic() < next_check:
                         cancel = threading.Event()
                         job = pool.submit(measure, by_host[h], direct, via, cancel)
                         pending = (h, cancel, job)
                         next_probe = time.monotonic() + PROBE_GAP
+                if time.monotonic() >= next_check:
+                    continue
                 if once and not pending and not missing:
                     return
                 time.sleep(0.2 if pending else 1)
-        except (SelectorError, sqlite3.DatabaseError) as exc:
+        except (SelectorError, sqlite3.DatabaseError, KeyboardInterrupt) as exc:
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            # Preserve the warm cache on normal exit. An interrupted network
+            # change still needs to revoke both sets of approvals.
+            if interrupted and not switching:
+                raise
             if pending:
                 pending[1].set()
-            if isinstance(exc, SelectorError):
-                # A failed rollback may precede the negative cache write.
-                # Don't immediately restore that DIRECT choice on restart.
+            # A failed rollback or a failed negative write can leave an old
+            # DIRECT approval in the database for the next process.
+            stale = switching or tuple(current.values())
+            if once or interrupted:
                 with contextlib.suppress(sqlite3.DatabaseError):
-                    cache.invalidate_direct(current.values())
-            if once:
+                    cache.invalidate_direct(stale)
                 raise
-            _hold_gateway(proc, active, choose)
+            _hold_gateway(proc, active, choose, cache, stale)
         finally:
             if pending:
                 pending[1].set()

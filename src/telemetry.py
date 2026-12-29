@@ -173,6 +173,8 @@ def queue_state(dev):
     return dict(
         root=root.get("kind", "unknown"),
         fq_codel=len(leaves),
+        rate_mbps=((root.get("options") or {}).get("rate", 0) / 125000
+                   if root.get("kind") == "tbf" else None),
         drops=root.get("drops", 0),
         backlog_bytes=root.get("backlog", 0),
     )
@@ -261,11 +263,11 @@ class Sample:
         def service_memory():
             return {k: memory_current(k) for k in UNITS}
 
-        # Sample counters together before potentially slow controller and
-        # service checks so that their latency does not bias the next delta.
-        current = query("usage", read_usage)
+        # Read procfs before the accounting subprocess. Its latency can vary
+        # considerably between polls, shifting the apparent NIC rates.
         iface = query("nic", lambda: nic(self.dev))
         cpu = query("cpu", load_cpu)
+        current = query("usage", read_usage)
         active = query("sessions", sessions)
         query("system", system)
         query("units", unit_state, 6)
@@ -305,30 +307,39 @@ class Sample:
                 self.recent[name] = now
         self.recent = {name: t for name, t in self.recent.items() if now - t < 60 and name in known}
         report["recent_seconds"] = {name: int(now - t) for name, t in self.recent.items()}
-        elapsed = now - self.last.get("time", now)
+        self.last["time"] = now
 
-        def deltas(group, raw, keys):
-            prior = self.last.get(group)
-            missing = dict.fromkeys(keys)
-            if elapsed < 0.15 or raw is None or prior is None:
-                return missing
-            if group == "usage" and any(raw[k] != prior[k] for k in ("month", "phase")):
-                return missing
-            if any(raw[k] < prior[k] for k in keys):
-                return missing
+        def interval(group, raw, keys, identity=()):
+            then, prior = self.last.get(group, (now, None))
+            elapsed = now - then
+            reset = (
+                raw is None
+                or prior is None
+                or any(raw[k] != prior[k] for k in identity)
+                or any(raw[k] < prior[k] for k in keys)
+            )
+            # Even a very short poll can observe a failure or reset. Keep
+            # unrelated baselines so their intervals can still accumulate.
+            ready = elapsed >= 0.15
+            if reset or force or ready:
+                self.last[group] = (now, raw)
+            return (prior if ready and not reset else None), elapsed
+
+        def deltas(group, raw, keys, identity=()):
+            prior, elapsed = interval(group, raw, keys, identity)
+            if prior is None:
+                return dict.fromkeys(keys)
             return {k: round((raw[k] - prior[k]) / elapsed, 1) for k in keys}
 
         rates = deltas("nic", iface, ("rx_bytes", "tx_bytes"))
-        rates.update(deltas("usage", current, ("up", "down")))
-        pcpu = self.last.get("cpu")
+        rates.update(deltas("usage", current, ("up", "down"), ("month", "phase")))
+        pcpu, _ = interval("cpu", cpu, (0, 1))
         report.pop("cpu")
         report["cpu_percent"] = None
-        if pcpu and cpu and elapsed >= 0.15:
+        if pcpu is not None:
             total, idle = cpu[0] - pcpu[0], cpu[1] - pcpu[1]
             if total > 0 and 0 <= idle <= total:
                 report["cpu_percent"] = round(100 * (1 - idle / total), 1)
-        if not self.last or elapsed >= 0.15 or force:
-            self.last = {"time": now, "cpu": cpu, "usage": current, "nic": iface}
         report.update(
             rates_Bps=rates, interface=self.dev, unavailable=warnings, sampled_at=sampled_at
         )
