@@ -24,28 +24,42 @@ Edge Proxy 为个人和小团队生成可直接导入的 Mihomo 和 sing-box 配
 
 | 准备项 | 要求 |
 | --- | --- |
-| 主机 | systemd、Git、管理员权限。已验证 amd64，arm64 提供安装路径，尚未实机验证 |
+| 主机 | systemd、curl、管理员权限。已验证 amd64，arm64 提供安装路径，尚未实机验证 |
 | 域名 | A 记录指向主机的公网 IPv4。IPv6 可用时再添加指向同一台主机的 AAAA |
 | 入站 | 保留 SSH。为 Hysteria 2 开放 UDP 443，为 AnyTLS 和订阅开放 TCP 443。自动签发和续期还需 TCP 80 |
 
-在服务器上获取当前 `main` 分支源码。需要固定版本时，先核对准备部署的提交，再以管理员权限运行安装器。
+### 一键安装 v1.8.0
+
+[v1.8.0 正式版](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.8.0) · [更新日志](CHANGELOG.md) · [完整源码](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-1.8.0.zip) · [SHA-256 清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/SHA256SUMS)
+
+在服务器的 SSH 终端执行下面一行。命令从固定版本下载[基础网关安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-install.sh)，校验 SHA-256，成功后才启动向导。按提示输入域名和证书邮箱，阅读并确认签发条款。默认由 Certbot 处理续期。
 
 ```bash
-git clone --depth 1 https://github.com/xiemonb666/edge-proxy.git
-cd edge-proxy
-git log -1 --oneline
-bash install.sh --help
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-install.sh' -o "$f"; echo '3d100932e7c0302d319812752cbf0f69986f94d52062afd214c9de6c413704e6  '"$f" | sha256sum --check --strict -; sudo bash "$f")
 ```
 
-确认安装范围后，按向导输入域名和证书邮箱，阅读并确认签发条款。默认由 Certbot 处理续期。
+安装完成后检查服务，打开管理面板。
 
 ```bash
-sudo bash install.sh
 sudo proxyctl check
 sudo proxyctl
 ```
 
-基础安装到这里就可以使用。已有证书、非标准 SSH 端口和单文件安装等场景见[安装与维护手册](docs/operations.md)。[发布包](https://github.com/xiemonb666/edge-proxy/releases)按各自标签提供，单文件安装器仅包含基础网关。
+基础网关至此即可使用。[Edge Flow 调度器](#可选的服务端调度)单独安装，默认关闭。使用已有证书、非标准 SSH 端口或自定义参数时，请先看[安装手册](docs/operations.md)。
+
+<details>
+<summary>从 v1.8.0 标签安装或审阅源码</summary>
+
+```bash
+git clone --branch v1.8.0 --depth 1 https://github.com/xiemonb666/edge-proxy.git
+cd edge-proxy
+git describe --tags --exact-match
+bash install.sh --help
+```
+
+确认版本和安装范围后，在仓库根目录执行 `sudo bash install.sh`。与上面的一键安装任选一种。仓库根目录的 `install.sh` 依赖同目录源码，单独下载时请选择发布附件 `edge-proxy-install.sh`。
+
+</details>
 
 ## 导入订阅
 
@@ -81,12 +95,21 @@ Mihomo 日常组保持 `Auto`，下载组选 `Adaptive transfer`。完整版的 
 
 这一层不解密网站 HTTPS，不拆分同一条 HTTP/2 连接里的请求，也不调度网站侧 HTTP/3。单个下载连接不会因此变成多通道。
 
-先执行 `sudo proxyctl queue`。新装网关默认不设固定出口速率。只有已经按实测带宽配置项目托管的 TBF 与 FQ-CoDel 队列，并满足 TCX、IFB、FQ 等[扩展要求](qos/README.md)的主机，才适合从仓库根目录执行以下首次安装步骤。
+先执行 `sudo proxyctl queue`。新装网关默认不设固定出口速率。只有已经按实测带宽配置项目托管的 TBF 与 FQ-CoDel 队列，并满足 TCX、IFB、FQ 等[扩展要求](qos/README.md)的主机，才适合安装。
+
+首次安装可直接使用 [Edge Flow v1.8.0 独立包](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-flow-1.8.0-linux.zip)。以下命令需要 `curl` 和 Python 3，会核对压缩包及内部清单，再进行宿主和隔离自检。已经安装的主机请使用 `sudo edge-flow test`。
 
 ```bash
 (
-  set -e
-  cd qos
+  set -eu
+  d=$(mktemp -d /tmp/edge-flow.XXXXXXXXXX)
+  trap 'rm -rf -- "$d"' EXIT
+  cd "$d"
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+    'https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-flow-1.8.0-linux.zip' -o flow.zip
+  echo '984b31c85c9feb7ded656427fc95423344dd3cdb833c868b82b683b19fe804ea  flow.zip' | sha256sum --check --strict -
+  python3 -Im zipfile -e flow.zip .
+  cd edge-flow-1.8.0
   sha256sum --strict --check SHA256SUMS
   sudo python3 -IB manage.py check
   sudo sh ./install.sh

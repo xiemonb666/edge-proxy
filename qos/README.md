@@ -22,7 +22,7 @@ Edge Proxy 的可选服务端调度组件。它根据独立网站连接的流量
 
 已测试 Ubuntu 24.04、Linux 7.0 AWS x86-64、systemd 255、libbpf 1.3、iproute2、bpftool、nftables、Python 3.12。需要小端 Linux、内核 TCX 支持、IFB、sch_fq、CONFIG_NET_CLS_ACT=y、内核配置文件、iproute2 的 FQ 参数支持，及允许加载 eBPF 和创建网络命名空间的权限。网关须使用独立的 sing-box 用户、单个默认 IPv4 出口，以及原项目管理的 TBF 与 FQ-CoDel。安装器碰到外来 tc、XDP、netdev 过滤器、流表或不识别的网络配置会停止。现有不同网络策略需要另行评估，不能删去安全规则来满足检查。
 
-基础网关默认不配置固定速率。先用 `sudo proxyctl queue` 查看当前队列。扩展要求由项目管理的 TBF 14: 和 FQ-CoDel 15:，速率为 50 至 2000 Mbps 的整数。只有掌握持续带宽实测值时，才考虑按[队列设置](../docs/architecture.md#在测过带宽的独立主机上调速)调整。未满足条件时可以继续使用基础网关。
+基础网关默认不配置固定速率。先用 `sudo proxyctl queue` 查看当前队列。扩展要求由项目管理的 TBF 14: 和 FQ-CoDel 15:，速率为 50 至 2000 Mbps 的整数。只有掌握持续带宽实测值时，才考虑按[队列设置](https://github.com/xiemonb666/edge-proxy/blob/v1.8.0/docs/architecture.md#在测过带宽的独立主机上调速)调整。未满足条件时可以继续使用基础网关。
 
 确认文件来自可信来源。在完整仓库里进入 `qos/`，使用独立扩展压缩包时进入解压后的扩展目录。下面的命令用于首次安装，预检会检查宿主机并在独立网络命名空间运行自检。预检不通过时保留现有设置。已装扩展的机器使用 `sudo edge-flow test`。
 

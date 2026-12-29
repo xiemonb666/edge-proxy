@@ -13,11 +13,11 @@
 
 ## 首次安装
 
-基础网关与可选的 [Edge Flow](../qos/README.md) 分开安装。下列方式任选一种。需要调度器时，请另外保留完整源码及其 `qos/` 目录。
+建议先用 [v1.8.0 固定版本的一键命令](../README.md#一键安装-v180)安装基础网关。下列安装方式任选一种。可选的 [Edge Flow](../qos/README.md) 支持[独立压缩包](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-flow-1.8.0-linux.zip)或完整仓库的 `qos/` 目录。已经有基础网关时，单独安装扩展无需重装网关。
 
 ### 从源码安装
 
-在克隆或解压后的项目根目录执行。
+下载 [v1.8.0 完整源码](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-1.8.0.zip) 并核对 [SHA-256](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/SHA256SUMS)，或克隆 `v1.8.0` 标签。在确认过版本的项目根目录执行。
 
 ```bash
 sudo bash install.sh
@@ -52,15 +52,17 @@ sudo bash install.sh edge.example.org --cert-chain /path/fullchain.pem --cert-ke
 
 ### 单文件安装
 
-将发布包中的 `edge-proxy-install.sh` 传到服务器，核对发布者提供的 SHA-256 后运行。
+将 [v1.8.0 单文件安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-install.sh) 传到服务器。在下载目录中校验后运行。源码根目录的 `install.sh` 无法脱离源码独立运行。
 
 ```bash
-sudo bash edge-proxy-install.sh
+echo '3d100932e7c0302d319812752cbf0f69986f94d52062afd214c9de6c413704e6  edge-proxy-install.sh' | sha256sum --check --strict - && sudo bash edge-proxy-install.sh
 ```
 
 单文件内含服务端源码。系统包、固定版本的协议内核和证书申请仍需要外网。脚本先校验内嵌压缩包，再解包。外层文件的可信度取决于取得它的渠道。
 
 ### 已有网关提供的 curl 命令
+
+自建分发使用原网关已安装的源码。旧网关仍可能分发旧版本，文件校验本身不保证版本号。需要 v1.8.0 时请使用上面的固定版本。
 
 若管理的另一台网关已开启安装器分发，在原网关运行 `sudo proxyctl installer verified`，或在面板按 **4 → I**。将输出的整行命令复制到新主机。它先下载入口脚本并校验 SHA-256，随后以管理员权限运行。直接执行 `sudo proxyctl installer` 也会附带校验。仅在信任 HTTPS 下载入口时考虑使用 `sudo proxyctl installer url` 返回的短命令。
 

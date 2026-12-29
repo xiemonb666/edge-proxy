@@ -24,28 +24,42 @@ For example, browsing a GitHub repository and calling its API use the everyday r
 
 | Requirement | What to prepare |
 | --- | --- |
-| Host | systemd, Git and sudo access. Tested on amd64. The arm64 installation path has not been verified on hardware. |
+| Host | systemd, curl and sudo access. Tested on amd64. The arm64 installation path has not been verified on hardware. |
 | DNS | Point one A record at the server's public IPv4 address. Add AAAA only if the same host has working IPv6. |
 | Inbound | Keep SSH accessible. Allow UDP 443 for Hysteria 2 and TCP 443 for AnyTLS and subscriptions. Automatic certificate issuance and renewal also need TCP 80. |
 
-Get the current `main` branch on the server. Review the revision and installer before granting administrative privileges.
+### Install v1.8.0
+
+[v1.8.0 release](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.8.0) · [Changelog](CHANGELOG.md) · [Full source](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-1.8.0.zip) · [SHA-256 checksums](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/SHA256SUMS)
+
+Run this line in an SSH terminal. It downloads the [base installer](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-install.sh) for a fixed release, verifies the pinned SHA-256 digest and starts the wizard only after the check succeeds. Follow the prompts for your domain, certificate email and terms. Certbot handles renewal by default.
 
 ```bash
-git clone --depth 1 https://github.com/xiemonb666/edge-proxy.git
-cd edge-proxy
-git log -1 --oneline
-bash install.sh --help
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-proxy-install.sh' -o "$f"; echo '3d100932e7c0302d319812752cbf0f69986f94d52062afd214c9de6c413704e6  '"$f" | sha256sum --check --strict -; sudo bash "$f")
 ```
 
-Follow the prompts for the domain, certificate email and terms. Certbot handles renewal by default.
+After installation, check the gateway and open the console.
 
 ```bash
-sudo bash install.sh
 sudo proxyctl check
 sudo proxyctl
 ```
 
-The base gateway can now serve clients. For a custom SSH port, pass `--ssh-port PORT` at first installation. Use `--cert-chain` and `--cert-key` together with absolute paths for an existing certificate. Supply your own renewal job in that case and call `sudo proxyctl cert` after renewal. [Tagged releases](https://github.com/xiemonb666/edge-proxy/releases) have their own versions. The single-file installer includes the base gateway only.
+The base gateway is ready. [Edge Flow](#optional-server-scheduling) is a separate, opt-in installation. For a custom SSH port, pass `--ssh-port PORT` at first installation. To use an existing certificate, pass both `--cert-chain` and `--cert-key` with absolute paths, manage renewal yourself and run `sudo proxyctl cert` after renewal.
+
+<details>
+<summary>Review or install from the v1.8.0 tag</summary>
+
+```bash
+git clone --branch v1.8.0 --depth 1 https://github.com/xiemonb666/edge-proxy.git
+cd edge-proxy
+git describe --tags --exact-match
+bash install.sh --help
+```
+
+After your review, run `sudo bash install.sh` in the repository root. Choose one installation method. The root script needs the rest of the source tree. For a single file, use the release asset `edge-proxy-install.sh`.
+
+</details>
 
 ## Client profiles
 
@@ -81,12 +95,21 @@ The client picks a route when a connection starts. **Edge Flow schedules replies
 
 This covers new TCP 443 connections from the gateway to websites. It does not decrypt site HTTPS, separate requests within one HTTP/2 connection, handle website-side HTTP/3 or split a single download across channels. No dedicated downloader or subscription change is required.
 
-Start with `sudo proxyctl queue`. A fresh gateway has no fixed egress rate by default. Edge Flow requires an existing, measured project-managed TBF and FQ-CoDel queue, a dedicated sing-box account, a single default IPv4 interface and Linux support for TCX, IFB and FQ. Check the [full requirements](qos/README.md) first. On a compatible gateway, run the following from the repository root for the first installation.
+Start with `sudo proxyctl queue`. A fresh gateway has no fixed egress rate by default. Edge Flow requires a measured, project-managed TBF and FQ-CoDel queue, a dedicated sing-box account, a single default IPv4 interface and Linux support for TCX, IFB and FQ. Check the [full requirements](qos/README.md) first.
+
+For a first installation, the [Edge Flow v1.8.0 package](https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-flow-1.8.0-linux.zip) works independently of a source checkout. The following commands require `curl` and Python 3. They verify the archive and internal manifest before running preflight checks. Use `sudo edge-flow test` if the extension is already installed.
 
 ```bash
 (
-  set -e
-  cd qos
+  set -eu
+  d=$(mktemp -d /tmp/edge-flow.XXXXXXXXXX)
+  trap 'rm -rf -- "$d"' EXIT
+  cd "$d"
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+    'https://github.com/xiemonb666/edge-proxy/releases/download/v1.8.0/edge-flow-1.8.0-linux.zip' -o flow.zip
+  echo '984b31c85c9feb7ded656427fc95423344dd3cdb833c868b82b683b19fe804ea  flow.zip' | sha256sum --check --strict -
+  python3 -Im zipfile -e flow.zip .
+  cd edge-flow-1.8.0
   sha256sum --strict --check SHA256SUMS
   sudo python3 -IB manage.py check
   sudo sh ./install.sh
