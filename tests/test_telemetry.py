@@ -145,6 +145,30 @@ class SamplingTest(unittest.TestCase):
             )
         )
 
+    def test_ena_interval_uses_only_fresh_samples(self):
+        get = Mock(side_effect=[{"pps": 10}, {"pps": 25}, {"pps": 28}, {"pps": 30}])
+        with patch.object(t, "ethtool", get):
+            self.assertIsNone(self.app.refresh(0)["ena_change"])
+            self.assertIsNone(self.app.refresh(14)["ena_change"])
+            delta = {"seconds": 15, "counts": {"pps": 15}}
+            self.assertEqual(self.app.refresh(15)["ena_change"], delta)
+            self.assertEqual(self.app.refresh(29)["ena_change"], delta)
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(self.app.refresh(34)["ena_change"], {"seconds": 19, "counts": {"pps": 3}})
+            self.assertIsNone(self.app.refresh(1)["ena_change"])
+
+    def test_ena_recovery_and_counter_reset_require_a_new_baseline(self):
+        get = Mock(side_effect=[
+            {"rx": 20}, {"rx": 19}, {"rx": 21, "tx": 9}, RuntimeError("controller"),
+            {"rx": 21, "tx": 18}, {"rx": 22, "tx": 18},
+        ])
+        with patch.object(t, "ethtool", get):
+            for instant in (0, 15, 30, 45, 46):
+                self.assertIsNone(self.app.refresh(instant)["ena_change"])
+            self.assertEqual(self.app.refresh(61)["ena_change"], {
+                "seconds": 15, "counts": {"rx": 1, "tx": 0},
+            })
+
     def test_one_identity_multiple_streams_and_expiry(self):
         self.raw["connections"] = [
             stream("AnyTLS/tcp", "account-phone"),

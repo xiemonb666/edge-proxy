@@ -92,6 +92,46 @@ class Regional(unittest.TestCase):
             self.assertEqual(len(sizes), 1)
             self.assertLessEqual(sizes.pop(), 28672)
 
+    def test_independent_tcp_backups_for_all_fallback_groups(self):
+        for ipv6 in (CFG["ipv6"], ""):
+            for lite in (False, True):
+                for private in (False, True):
+                    p = make({**CFG, "ipv6": ipv6}, lite=lite, private=private)
+                    nodes = {n["name"]: n for n in p["proxies"]}
+                    backups = [g for g in p["proxy-groups"] if g["type"] == "fallback"]
+                    self.assertEqual(len(backups), 3)
+                    second = "AnyTLS · IPv6 优先" if ipv6 else "AnyTLS · Dual"
+                    for group in backups:
+                        self.assertEqual(group["proxies"][1:], [second, "AnyTLS · IPv4"])
+                    self.assertEqual(nodes[second]["server"], CFG["domain"])
+                    self.assertEqual(nodes[second]["ip-version"], "ipv6-prefer" if ipv6 else "dual")
+                    self.assertEqual(nodes["AnyTLS · IPv4"]["server"], CFG["ipv4"])
+                    low = next(g for g in p["proxy-groups"] if g["name"] == "Low latency")
+                    self.assertEqual(low["proxies"][0], "AnyTLS · Dual")
+                    if ipv6:
+                        self.assertNotIn(second, low["proxies"])
+                    for label in (second, "AnyTLS · IPv4", "AnyTLS · Dual"):
+                        self.assertEqual(nodes[label]["sni"], CFG["domain"])
+                        self.assertIs(nodes[label]["skip-cert-verify"], False)
+
+    def test_only_active_path_groups_use_the_short_interval(self):
+        for lite in (False, True):
+            for private in (False, True):
+                for ipv6 in (CFG["ipv6"], ""):
+                    p = make({**CFG, "ipv6": ipv6}, lite=lite, private=private)
+                    groups = {g["name"]: g for g in p["proxy-groups"] if "url" in g}
+                    self.assertEqual({k: g["interval"] for k, g in groups.items()}, {
+                        "Auto": 12, "Low latency": 90, "Adaptive transfer": 12, "Fast transfer": 12,
+                    })
+                    self.assertEqual(groups["Auto"]["proxies"][0], "Low latency")
+                    for group in groups.values():
+                        self.assertIs(group["lazy"], True)
+                        self.assertEqual(group["timeout"], 2700)
+                        self.assertEqual(group["max-failed-times"], 2)
+                    for pool in p["proxy-providers"].values():
+                        self.assertEqual(pool["health-check"], {"enable": False})
+                    self.assertIs(p["unified-delay"], False)
+
     def test_download_modes(self):
         for v in (CFG, {**CFG, "ipv6": ""}):
             for lite in (False, True):

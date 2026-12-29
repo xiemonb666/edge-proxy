@@ -228,20 +228,40 @@ def make(settings, lite=False, *, private=False):
             "health-check": {"enable": False},
             "payload": [{**entry, "name": f"Flow {i + 1} · Dual"} for i in range(lanes)],
         }
+    # Test the selected path more often than we rank all candidates. This
+    # allows fallback even if the inner latency selector caches a stale lane.
     test = {
         "url": "https://www.gstatic.com/generate_204",
         "expected-status": 204,
-        "interval": 300,
+        "interval": 12,
         "timeout": 2700,
         "max-failed-times": 2,
         "lazy": True,
     }
+    # Each probe writes the result for its node and URL. A slow failed
+    # dial in one family can overwrite a successful Dual probe. Give
+    # fallback its own IPv6-preferred TCP session alongside literal IPv4.
+    # Keep Dual in the normal ranking and on IPv4-only gateways.
+    backup = a6 if ip6 else "AnyTLS · Dual"
     grp.append({"name": "Gateway", "type": "select", "proxies": ["Auto"] + browse})
     grp.append(
-        {"name": "Auto", "type": "fallback", "proxies": ["Low latency", a4], **test}
+        {
+            "name": "Auto",
+            "type": "fallback",
+            # IPv6-only networks cannot use the literal IPv4 backup.
+            "proxies": ["Low latency", backup, a4],
+            **test,
+        }
     )
     grp.append(
-        {"name": "Low latency", "type": "url-test", "tolerance": 15, "proxies": ["AnyTLS · Dual", h6, h4], **test}
+        {
+            "name": "Low latency",
+            "type": "url-test",
+            "tolerance": 15,
+            "proxies": ["AnyTLS · Dual", h6, h4],
+            **test,
+            "interval": 90,
+        }
     )
     grp.append(
         {
@@ -254,7 +274,7 @@ def make(settings, lite=False, *, private=False):
         {
             "name": "Adaptive transfer",
             "type": "fallback",
-            "proxies": [auto, "AnyTLS · Dual", a4],
+            "proxies": [auto, backup, a4],
             **test,
         }
     )
@@ -262,7 +282,7 @@ def make(settings, lite=False, *, private=False):
         {
             "name": "Fast transfer",
             "type": "fallback",
-            "proxies": ["Parallel", "AnyTLS · Dual", a4],
+            "proxies": ["Parallel", backup, a4],
             **test,
         }
     )

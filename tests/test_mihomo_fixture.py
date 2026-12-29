@@ -14,6 +14,32 @@ import mihomo
 
 
 class FixtureTests(unittest.TestCase):
+    def test_fallback_graph_is_offline_and_fails_closed(self):
+        ports = [5501, 5502, 5503]
+        with patch.object(mihomo, "mixed_port", return_value=5510):
+            for dual in (True, False):
+                for lite in (True, False):
+                    tcp = "AnyTLS · IPv6 优先" if dual else "AnyTLS · Dual"
+                    cfg = mihomo.fallback_profile(dual, lite, tcp, ports)
+                    self.assertEqual(cfg["bind-address"], "127.0.0.1")
+                    self.assertFalse(cfg["allow-lan"] or cfg["tun"]["enable"] or cfg["dns"]["enable"])
+                    self.assertEqual(cfg["rules"][-1], "MATCH,REJECT")
+                    self.assertEqual(len(cfg["rules"]), 4)
+                    for port, line in zip(ports, cfg["rules"][:-1], strict=True):
+                        self.assertIn(f"((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{port}))", line)
+                    nodes = list(cfg["proxies"])
+                    for provider in cfg["proxy-providers"].values():
+                        nodes.extend(provider["payload"])
+                    self.assertEqual([n["name"] for n in nodes if n["type"] != "reject"], [tcp])
+                    self.assertTrue(all(set(n) == {"name", "type"} for n in nodes))
+                    for group in cfg["proxy-groups"]:
+                        if "url" in group:
+                            self.assertEqual(group["url"], "http://127.0.0.1:5501/health")
+            with self.assertRaises(ValueError):
+                mihomo.fallback_profile(False, True, "AnyTLS · IPv6 优先", ports)
+            with self.assertRaises(ValueError):
+                mihomo.fallback_profile(True, True, "AnyTLS · IPv4", [1, 2, 2])
+
     def test_mixed_port_retries_both_protocols_and_releases_sockets(self):
         active = set()
         candidates = iter([51001, 51002, 51003])
@@ -48,6 +74,31 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(len(udp_attempts), 3)
         for port, sock in enumerate(udp_attempts, 51001):
             sock.bind.assert_called_once_with(("127.0.0.1", port))
+
+    def test_contiguous_udp_exclusions_do_not_exhaust_retries(self):
+        offered = []
+        checked = []
+
+        @contextmanager
+        def fake_socket(family, kind):
+            sock = Mock()
+            if kind == socket.SOCK_STREAM:
+                sock.bind.side_effect = lambda address: offered.append(address[1])
+                sock.getsockname.side_effect = lambda: ("127.0.0.1", offered[-1] or 52000 + len(offered))
+            else:
+                def test(address):
+                    checked.append(address[1])
+                    if address[1] > 52000:
+                        raise PermissionError("UDP range unavailable")
+                sock.bind.side_effect = test
+            yield sock
+
+        with patch.object(socket, "socket", fake_socket), patch.object(
+            mihomo.secrets, "randbelow", return_value=1234
+        ):
+            self.assertEqual(mihomo.mixed_port(), 21234)
+        self.assertEqual(offered, [0, 0, 0, 0, 21234])
+        self.assertEqual(checked, [52001, 52002, 52003, 52004, 21234])
 
     def test_port_failure_is_bounded(self):
         with patch.object(socket, "socket", side_effect=OSError("unavailable")) as create:

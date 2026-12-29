@@ -220,6 +220,7 @@ class Sample:
         self.cached = {}
         self.retry = {}
         self.recent = {}
+        self.ena_change = None
 
     def refresh(self, now, force=False):
         if self.last and now < self.last["time"]:
@@ -228,6 +229,7 @@ class Sample:
             self.cached.clear()
             self.retry.clear()
             self.recent.clear()
+            self.ena_change = None
         warnings = []
         report = {}
         started = time.monotonic()
@@ -271,7 +273,22 @@ class Sample:
         query("certificate", lambda: certificates.status(self.cfg), 60)
         query("roster", roster, 4)
         query("queue", lambda: queue_state(self.dev), 6)
-        query("ena", lambda: ethtool(self.dev), 15)
+        # A cached refresh is not another counter sample. Retain the most
+        # recent real interval until the next poll, without new subprocesses.
+        previous = self.cached.get("ena")
+        previous_time = self.times.get("ena")
+        ena = query("ena", lambda: ethtool(self.dev), 15)
+        if not ena:
+            self.ena_change = None
+        elif force or self.times["ena"] != previous_time:
+            self.ena_change = None
+            if (previous and previous_time is not None and now - previous_time >= 1
+                    and previous.keys() == ena.keys() and all(ena[k] >= previous[k] for k in ena)):
+                self.ena_change = {
+                    "seconds": round(now - previous_time, 1),
+                    "counts": {k: n - previous[k] for k, n in ena.items()},
+                }
+        report["ena_change"] = self.ena_change
         query("distribution", lambda: (ETC / "distribution.json").is_file(), 4)
         known = set(report["roster"] or ["owner"])
         if active is not None:

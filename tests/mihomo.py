@@ -3,13 +3,16 @@
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import http.client
+import http.server
 import ipaddress
 from itertools import product
 import os
 from pathlib import Path
 import queue
 import re
+import secrets
 import shutil
 import socket
 import subprocess as sp
@@ -75,7 +78,10 @@ def mixed_port():
     for attempt in range(attempts):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
-                tcp.bind(("127.0.0.1", 0))
+                # Adjacent dynamic TCP ports can all be excluded for UDP.
+                # Try dispersed loopback candidates after the OS suggestions.
+                candidate = 0 if attempt < 4 else 20000 + secrets.randbelow(29152)
+                tcp.bind(("127.0.0.1", candidate))
                 address = tcp.getsockname()
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                     udp.bind(address)
@@ -216,12 +222,103 @@ def running(command, opts, cfg):
             proc.stdin.close()
 
 
+def fallback_profile(dual, lite, healthy, ports):
+    """Keep the real selection graph. Only one TCP candidate can reach loopback."""
+    original = lab_profile(dual, lite)
+    if healthy not in {n["name"] for n in original["proxies"] if n["type"] == "anytls"}:
+        raise ValueError("Expected a generated TCP node")
+    targets = ("Lab", "Download", "Fast transfer")
+    if len(set(ports)) != 3 or len(ports) != 3 or not all(0 < p < 65536 for p in ports):
+        raise ValueError("Expected three distinct test ports")
+    url = f"http://127.0.0.1:{ports[0]}/health"
+    for group in original["proxy-groups"]:
+        if "url" in group:
+            group["url"] = url
+    for provider in original["proxy-providers"].values():
+        provider["payload"] = [{"name": n["name"], "type": "reject"} for n in provider["payload"]]
+    return {
+        "mixed-port": mixed_port(), "mode": "rule", "bind-address": "127.0.0.1",
+        "allow-lan": False, "geo-auto-update": False, "tun": {"enable": False},
+        "dns": {"enable": False}, "find-process-mode": "off",
+        "proxies": [{"name": n["name"], "type": "direct" if n["name"] == healthy else "reject"}
+                    for n in original["proxies"]],
+        "proxy-groups": original["proxy-groups"], "proxy-providers": original["proxy-providers"],
+        "rules": [
+            f"AND,((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{port})),{name}"
+            for port, name in zip(ports, targets, strict=True)
+        ] + ["MATCH,REJECT"],
+    }
+
+
+def exercise_fallback(start):
+    # Network access is limited to three local origins. No TLS secrets, public
+    # endpoints or system routes are needed to verify the group decisions.
+    token = secrets.token_bytes(16)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(204 if self.path == "/health" else 404)
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path != "/payload":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(token)))
+            self.end_headers()
+            self.wfile.write(token)
+
+    class Origin(http.server.ThreadingHTTPServer):
+        request_queue_size = 32
+
+    def available(entrance, port):
+        conn = http.client.HTTPConnection("127.0.0.1", entrance, timeout=1)
+        try:
+            conn.set_tunnel("127.0.0.1", port)
+            conn.request("GET", "/payload")
+            with conn.getresponse() as response:
+                return response.status == 200 and response.read(len(token) + 1) == token
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
+
+    count = 0
+    with ExitStack() as stack:
+        ports = []
+        for _ in range(3):
+            server = stack.enter_context(Origin(("127.0.0.1", 0), Handler))
+            worker = threading.Thread(target=server.serve_forever, args=(.05,), daemon=True)
+            worker.start()
+            stack.callback(worker.join, 2)
+            stack.callback(server.shutdown)
+            ports.append(server.server_port)
+        for dual, lite in product((False, True), repeat=2):
+            for tcp in ("AnyTLS · IPv4", "AnyTLS · IPv6 优先" if dual else "AnyTLS · Dual"):
+                cfg = fallback_profile(dual, lite, tcp, ports)
+                with start(cfg):
+                    pending = set(ports)
+                    until = time.monotonic() + 6
+                    while pending and time.monotonic() < until:
+                        time.sleep(.08)
+                        pending = {p for p in pending if not available(cfg["mixed-port"], p)}
+                    if pending:
+                        raise RuntimeError(f"Failed local fallback {dual=} {lite=} {tcp=} {pending=}")
+                    count += len(ports)
+    print("PASS", count, "loopback fallback connections using synthetic transports")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--core", type=Path, required=True)
     p.add_argument("--rules", type=Path, required=True)
     p.add_argument("--compile-only", action="store_true", help="Run only -t checks, without a listener")
     p.add_argument("--dns", action="store_true", help="Also check resolver policies on loopback")
+    p.add_argument("--failover", action="store_true", help="Check TCP backup selection on loopback")
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="edge-check-") as directory:
         tmp = Path(directory)
@@ -245,6 +342,8 @@ def main():
         cfg, cases = fixture()
         with running(command, opts, cfg) as rows:
             exercise(cfg["mixed-port"], cases, rows)
+        if args.failover:
+            exercise_fallback(lambda cfg: running(command, opts, cfg))
         if args.dns:
             from dns_fixture import exercise_dns
             for private, fake in product((False, True), repeat=2):

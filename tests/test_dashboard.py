@@ -96,6 +96,18 @@ def display(s, page=1, w=80, h=24, index=0, offset=0):
 
 
 class DashboardTest(unittest.TestCase):
+    def test_network_page_shows_fresh_ena_deltas_and_preserves_totals(self):
+        s = sample()
+        self.assertNotIn("增量  入", display(s, page=3, h=29))
+        s["ena_change"] = dict(seconds=15.0, counts=dict(
+            bw_in_allowance_exceeded=2, bw_out_allowance_exceeded=0, pps_allowance_exceeded=1
+        ))
+        out = display(s, page=3, h=29)
+        self.assertIn("入 100  出 0  PPS 1", out)
+        self.assertIn("15s 增量  入 2  出 0  PPS 1", out)
+        for width in (24, 32, 38, 66):
+            self.assertLessEqual(len(display(s, page=3, h=15, w=width).splitlines()), 15)
+
     def test_overview(self):
         view = display(sample())
         for label in (

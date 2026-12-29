@@ -91,9 +91,34 @@ def _inline_routes(src, gw):
         for node in expected["proxies"] + payload:
             node["password"] = passwords[node["type"]]
         routes = {k: expected[k] for k in ("proxies", "proxy-groups", "proxy-providers")}
-        if not all(_matches(src[k], v) for k, v in routes.items()):
-            raise ValueError
-        return routes
+        for key in ("proxies", "proxy-providers"):
+            if not _matches(src[key], routes[key]):
+                raise ValueError
+        if _matches(src["proxy-groups"], routes["proxy-groups"]):
+            return routes
+
+        # Rebuild exact cached templates from trusted defaults. Never accept
+        # arbitrary intervals, extra targets or a mixture of release fields.
+        shared = copy.deepcopy(routes["proxy-groups"])
+        if ip6:
+            for group in shared:
+                if group["type"] == "fallback":
+                    group["proxies"][1] = "AnyTLS · Dual"
+            if _matches(src["proxy-groups"], shared):
+                return {**routes, "proxy-groups": shared}
+        for ranking, download in ((300, 300), (20, 12)):
+            legacy = copy.deepcopy(shared)
+            for group in legacy:
+                if group["name"] == "Auto":
+                    group["proxies"].remove("AnyTLS · Dual")
+                    group["interval"] = 300
+                elif group["name"] == "Low latency":
+                    group["interval"] = ranking
+                elif group["name"] in ("Adaptive transfer", "Fast transfer"):
+                    group["interval"] = download
+            if _matches(src["proxy-groups"], legacy):
+                return {**routes, "proxy-groups": legacy}
+        raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("Unexpected proxy pool. Refresh the generated profile.") from None
 

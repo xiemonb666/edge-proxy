@@ -10,6 +10,8 @@
 
 ## 新版功能
 
+- v1.3.1 缩短了活跃线路的故障检查间隔。网关有双栈地址时，网页和下载各自保留 IPv6 优先、独立 IPv4 两个 TCP 备用入口。刷新原订阅即可使用。见[切换实测与局限](docs/validation.md#v131-故障回退)。
+
 - 打开规则模式即可使用[按需下载](docs/clients.md#下载模式)。已识别的下载、软件分发和视频内容流量默认分到自适应连接池，聊天、登录和推理请求走日常线路。多个新请求能并行，单条端到端 HTTPS 连接保持完整。网络不支持 UDP 时，自动组选用 TCP 备份。
 - [Clash Mi 和 Verge](docs/clients.md) 现在通过内置地址列表选择可用地址族。双栈配置保留 IPv6 优先节点和独立的 IPv4 TCP 备份。首次加载减少重复测速。境内直连结合域名和 IP 数据库，未收录的普通域名也可按解析地址判断。
 - 安装器读取可用 CPU、内存、cgroup 限制与网卡发送队列来估算并行度和缓冲区。手工指定的参数优先。默认下载通道根据网络反馈调速，虚拟网卡的标称速率仅供参考。
@@ -24,17 +26,17 @@
 3. 建议先做云快照并保留控制台入口。安装器管理本机入站策略、内核网络参数、流量表、服务和证书。其他公网入站服务可能被拦截。避免在已有面板、Docker 网关、负载均衡器或共享 Web 主机上运行。
 4. 选择下面一种方式，在服务器里执行。向导会询问域名、证书账户邮箱及订阅协议。确认后才会申请证书。域名不需要带 `https://` 或路径。
 
-### 从 GitHub 安装 v1.3.0
+### 从 GitHub 安装 v1.3.1
 
 安装器将下载经过 SHA-256 校验的 Go 1.27.5，在临时目录编译本机 TLS 进程。源码只依赖 Go 标准库。安装期间需要访问 Go 官方下载站和 GitHub。
 
 以下命令下载固定版本，校验 SHA-256，随后启动交互向导。只在准备好的独立服务器上使用。运行前应审查脚本来源。同一仓库提供的散列可验证文件一致性，无法独立证明发布者身份。
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.0/edge-proxy-install.sh' -o "$f"; echo '0f60f6b89c639523e783bd8156ab91205cbe9b626b74db40ae6d5cf49c89c2f1  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.1/edge-proxy-install.sh' -o "$f"; echo 'ae52f14c1c4fea32b12b3782c7481d42b18736bb51056f2a3e6f2c8d3cfc83a9  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
-[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.0/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.0/SHA256SUMS)
+[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.1/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.1/SHA256SUMS)
 
 仓库不提供可直接使用的订阅和演示服务器。安装后在自己的服务器运行 `sudo proxyctl`，按 L 获取订阅。网站为通用示例，未内置生产环境的域名或凭据。
 
@@ -104,7 +106,7 @@ sudo proxyctl
 | 1 | 查看客户端与网卡用量、速率趋势、连接和资源 |
 | 2、↑、↓ | 选择设备别名，查看 Hysteria 2 与 AnyTLS 的当前应用连接 |
 | 设备页的 A、L、X | 创建设备、查看所选订阅、撤销设备。主身份为 owner |
-| 3 | 查看网卡收发、队列丢包、ENA 限制计数、宿主机资源和服务内存 |
+| 3 | 查看网卡收发、队列丢包、ENA 限制计数和最近一个采样周期的增量、宿主机资源和服务内存 |
 | 4 | 查看证书有效期、同步状态、续期程序和安装包分发 |
 | 维护页的 T、P | 核验公共服务的 TLS 证书、在空闲时刷新订阅文件 |
 | 维护页的 U、F、B | 触发到期检查、重新加载证书、重启两种协议 |

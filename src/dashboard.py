@@ -405,6 +405,18 @@ def network_page(s, h, w):
         rows.append(limits)
     else:
         rows.extend([heading("ENA 限制计数", w, "累计值，观察增量" if w >= 36 else "累计"), limits])
+    change = s.get("ena_change")
+    if change and h >= 10:
+        inc = change["counts"]
+        delta = line(
+            f"{change['seconds']:.0f}s 增量  入 ", inc.get("bw_in_allowance_exceeded", "—"),
+            "  出 ", inc.get("bw_out_allowance_exceeded", "—"),
+            "  PPS ", inc.get("pps_allowance_exceeded", "—"),
+        )
+        if delta.cell_len <= w:
+            if any(inc.get(k + "_allowance_exceeded", 0) for k in ("bw_in", "bw_out", "pps")):
+                delta.stylize(WARM)
+            rows.append(delta)
     resources = [] if compact else [heading("资源", w)]
     resources.append(machine(s, w))
     uptime = f"{info['uptime'] / 3600:.1f} h" if "uptime" in info else "—"

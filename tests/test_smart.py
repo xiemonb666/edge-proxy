@@ -59,6 +59,47 @@ class PoolTest(unittest.TestCase):
                 lane["password"] = "other"
                 self.assertEqual(source, before)
 
+    def test_inline_schedule_must_match_one_complete_version(self):
+        for lite in (True, False):
+            for v6 in ("", self.settings["ipv6"]):
+                raw = render(make({**self.settings, "ipv6": v6}, lite=lite))
+                old = smart.yaml.safe_load(raw.replace("@HY@", "H" * 43).replace("@AT@", "A" * 43))
+                hybrid = copy.deepcopy(old)
+                next(g for g in hybrid["proxy-groups"] if g["name"] == "Auto")["interval"] = 300
+                with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                    self.plan(hybrid)
+                if v6:
+                    mixed = copy.deepcopy(old)
+                    auto = next(g for g in mixed["proxy-groups"] if g["name"] == "Auto")
+                    auto["proxies"][1] = "AnyTLS · Dual"
+                    with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                        self.plan(mixed)
+                    for group in old["proxy-groups"]:
+                        if group["type"] == "fallback":
+                            group["proxies"][1] = "AnyTLS · Dual"
+                    self.assertEqual(self.plan(old)["proxy-groups"][:-1], old["proxy-groups"])
+                for group in old["proxy-groups"]:
+                    if group["name"] == "Auto":
+                        group["proxies"].remove("AnyTLS · Dual")
+                    if "interval" in group:
+                        group["interval"] = 300
+                planned = self.plan(old)
+                self.assertEqual(planned["proxy-groups"][:-1], old["proxy-groups"])
+                interim = copy.deepcopy(old)
+                for group in interim["proxy-groups"]:
+                    if group["name"] == "Low latency":
+                        group["interval"] = 20
+                    elif group["name"] in ("Adaptive transfer", "Fast transfer"):
+                        group["interval"] = 12
+                self.assertEqual(self.plan(interim)["proxy-groups"][:-1], interim["proxy-groups"])
+                for override in ({"interval": 12}, {"interval": 300.0}, {"interval": True},
+                                 {"interval": 1}, {"lazy": False}, {"hidden-hook": "reject"}):
+                    bad = copy.deepcopy(old)
+                    target = next(g for g in bad["proxy-groups"] if g["name"] == "Adaptive transfer")
+                    target.update(override)
+                    with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                        self.plan(bad)
+
     def test_legacy_explicit_lanes(self):
         source = make(self.settings)
         source["proxy-groups"] = [g for g in source["proxy-groups"] if g["name"] != "On demand"]
