@@ -528,11 +528,23 @@ def main():
                     raise RuntimeError("Inconsistent client ECH parameters")
             if privacy.DISPATCH.read_text().splitlines() != privacy.dispatch(load(CREDS), devices()).splitlines():
                 raise RuntimeError("Inconsistent AnyTLS identity list")
-            snap = meter.counters()
-            state = load(meter.LEDGER)
-            for k in meter.KEYS:
-                if snap["grants"][k] > state["caps"][k]:
-                    raise RuntimeError("Quota exceeds cap")
+            # A rolling grant may commit between the two reads. Retry a mismatch once.
+            for _ in range(2):
+                snap = meter.counters()
+                state = load(meter.LEDGER)
+                meter.validate_record(state)
+                if (
+                    state["month"] == meter.month()
+                    and state["caps"] == meter.limits(cfg, state["phase"])
+                    and not (state.get("pending") or state.get("sealing") or "sealed" in state)
+                    and all(
+                        state["last"][k] <= snap[k] <= snap["grants"][k] <= state["grants"][k]
+                        for k in meter.KEYS
+                    )
+                ):
+                    break
+            else:
+                raise RuntimeError("Inconsistent active ledger or kernel quotas")
             for name in ("edge-meter", *PROXY_UNITS):
                 cmd("systemctl", "is-active", "--quiet", name)
             from telemetry import sessions

@@ -1,0 +1,20 @@
+set "PYDIR=%USERPROFILE%\anaconda3"
+if defined EP_RUNTIME set "PYDIR=%EP_RUNTIME%"
+set "RUNPY=%PYDIR%\python.exe"
+if not exist "%RUNPY%" (
+  >&2 echo %EP_MISSING_PYTHON%
+  goto :finish
+)
+if not exist "%~dp0personal\@@SCRIPT@@" (
+  >&2 echo %EP_MISSING_SCRIPT%
+  goto :finish
+)
+set "PATH=%PYDIR%;%PYDIR%\Library\bin;%PYDIR%\DLLs;%SystemRoot%\System32;%SystemRoot%"
+if exist "%PYDIR%\Library\lib\tcl8.6" set "TCL_LIBRARY=%PYDIR%\Library\lib\tcl8.6"
+if exist "%PYDIR%\Library\lib\tk8.6" set "TK_LIBRARY=%PYDIR%\Library\lib\tk8.6"
+if "%MODE%"=="check" (
+  "%RUNPY%" -I -B -X utf8 "%~dp0personal\@@SCRIPT@@" --check
+) else (
+  "%RUNPY%" -I -B -X utf8 "%~dp0personal\@@SCRIPT@@"
+)
+if "%ERRORLEVEL%"=="0" set "STATUS=0"

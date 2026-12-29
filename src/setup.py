@@ -15,12 +15,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import meter
+import network
 import privacy
 from base import CONFIG, CREDS, ETC, SOURCE, STATE, dump, load, put
 from firewall import TABLE, valid_device
-from generate import validate
+from generate import validate, validate_domain
 from proxyctl import HA, SB, TLS, apply, cmd, service
-from release import FILES
+from release import source_files
 
 DEST = Path("/opt/edge-proxy")
 UNITS = Path("/etc/systemd/system")
@@ -54,17 +55,40 @@ def restore():
 
 
 def settings(args):
+    if args.domain:
+        if not args.domain.isascii():
+            raise ValueError("Expected a fully qualified ASCII DNS name")
+        args.domain = args.domain.lower().removesuffix(".")
+        validate_domain(args.domain)
     if CONFIG.exists():
         old = validate(load(CONFIG))
         if args.domain and args.domain != old["domain"]:
             raise ValueError("Installed domain differs from requested domain")
-        return old
+        # An upgrade keeps manual values, including those set by pre-1.3 installs.
+        budget = network.recommend(old["interface"])
+        if old.get("auto_lanes") is True:
+            old["lanes"] = budget["lanes"]
+        old["memory_mib"] = budget["memory_mib"]
+        return validate(old)
     if not args.domain:
         raise ValueError("A domain is required for the first installation")
-    dev = valid_device(
-        args.interface or cmd("ip", "-4", "route", "show", "default").split(" dev ")[1].split()[0]
-    )
-    ipv4 = args.ipv4 or socket.gethostbyname(args.domain)
+    if len(args.domain.rsplit(".", 1)[1]) < 2:
+        raise ValueError("Supply a valid public domain")
+    dev = args.interface
+    if not dev:
+        route = cmd("ip", "-4", "route", "show", "default").split()
+        if "dev" not in route or route.index("dev") + 1 == len(route):
+            raise ValueError("No default IPv4 interface found. Specify --interface")
+        dev = route[route.index("dev") + 1]
+    dev = valid_device(dev)
+    try:
+        socket.if_nametoindex(dev)
+    except OSError as exc:
+        raise ValueError("Selected network interface does not exist") from exc
+    try:
+        ipv4 = args.ipv4 or socket.gethostbyname(args.domain)
+    except socket.gaierror as exc:
+        raise ValueError("无法解析域名。请先设置公网 A 记录，再运行安装命令。") from exc
     ipv6 = args.ipv6
     if ipv6 is None:
         addrs = [
@@ -88,6 +112,7 @@ def settings(args):
     if "SSH_CONNECTION" in os.environ:
         ssh.add(int(os.environ["SSH_CONNECTION"].split()[-1]))
     cert = Path("/etc/letsencrypt/live") / args.domain
+    budget = network.recommend(dev)
     return validate(
         dict(
             domain=args.domain,
@@ -96,7 +121,9 @@ def settings(args):
             interface=dev,
             ssh_ports=sorted(ssh or {22}),
             label=args.label,
-            lanes=args.lanes,
+            lanes=budget["lanes"] if args.lanes is None else args.lanes,
+            auto_lanes=args.lanes is None,
+            memory_mib=budget["memory_mib"],
             lane_mbps=args.lane_mbps,
             client_bytes=args.cap_gb * 10**9,
             wire_bytes=args.wire_gb * 10**9,
@@ -107,11 +134,23 @@ def settings(args):
     )
 
 
+def socket_settings(template, budget, interface):
+    # Preserve every non-buffer setting, including redirect protections.
+    values = budget["sysctl"]
+    lines, seen = [], set()
+    for line in template.replace("@IFACE@", interface).splitlines():
+        key = line.partition("=")[0].strip()
+        if key in values:
+            seen.add(key)
+            line = key + " = " + values[key]
+        lines.append(line)
+    if seen != set(values):
+        raise RuntimeError("Socket buffer template is incomplete")
+    return "\n".join(lines) + "\n"
+
+
 def register(cfg):
-    for filename in FILES:
-        path = SOURCE / filename
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("Missing or unsafe input file " + filename)
+    for filename, path in source_files(SOURCE).items():
         write(
             DEST / filename,
             path.read_bytes(),
@@ -125,11 +164,12 @@ def register(cfg):
     def unit(name):
         return (SOURCE / "units" / name).read_text()
 
-    n = max(1, len(os.sched_getaffinity(0)))
-    memory = int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]) // 1024
+    budget = network.recommend(cfg["interface"])
+    n, memory = budget["cpu_count"], budget["memory_mib"]
     gomem = max(96, min(2048, int(memory * 0.28)))
     write(UNITS / "edge-meter.service", unit("edge-meter.service"), 0o644)
-    write(UNITS / "edge-tls.service", unit("edge-tls.service"), 0o644)
+    front = unit("edge-tls.service").replace("GOMAXPROCS=1 ", f"GOMAXPROCS={max(1, min(4, n // 2))} ")
+    write(UNITS / "edge-tls.service", front, 0o644)
     write(
         UNITS / "sing-box.service.d/zz-edge-proxy.conf",
         unit("sing-box.conf").replace("@CPUS@", str(n)).replace("@MEM@", str(gomem)),
@@ -139,7 +179,7 @@ def register(cfg):
     write(MODULES, "tcp_bbr\nsch_fq_codel\nnft_quota\n", 0o644)
     write(
         NET,
-        (SOURCE / "assets/network.conf").read_text().replace("@IFACE@", cfg["interface"]),
+        socket_settings((SOURCE / "assets/network.conf").read_text(), budget, cfg["interface"]),
         0o644,
     )
     if cfg["cert_chain"] == f"/etc/letsencrypt/live/{cfg['domain']}/fullchain.pem":
@@ -164,11 +204,11 @@ def deploy(args):
         _deploy_locked(args)
 
 
-def _deploy_locked(args):
-    OLD.clear()
+def inputs(args, *, live):
     cfg = settings(args)
     new = not CONFIG.exists()
-    if new and (meter.existing() or meter.LEDGER.exists() or (STATE / "commissioned").exists()):
+    if new and (meter.LEDGER.exists() or (STATE / "commissioned").exists()
+                or (live and meter.existing())):
         raise RuntimeError("Orphaned installation. Preserve existing counters.")
     if not new and (not CREDS.is_file() or not meter.LEDGER.is_file()):
         raise RuntimeError("Repair existing state before reinstalling")
@@ -181,6 +221,12 @@ def _deploy_locked(args):
         or os.stat(args.import_credentials).st_uid != 0
     ):
         raise ValueError("Import file must be owned by root and mode 0600")
+    return cfg, new
+
+
+def _deploy_locked(args):
+    OLD.clear()
+    cfg, new = inputs(args, live=True)
     os.makedirs(TLS, mode=0o750, exist_ok=True)
     os.chown(TLS, 0, grp.getgrnam("sing-box").gr_gid)
     os.chmod(TLS, 0o750)
@@ -282,7 +328,7 @@ def main():
     p.add_argument("--interface")
     p.add_argument("--ssh-port", type=int, action="append")
     p.add_argument("--label", default="Gateway")
-    p.add_argument("--lanes", type=int, default=6)
+    p.add_argument("--lanes", type=int, help="Override resource-based concurrent transfer lanes (2-10)")
     p.add_argument("--lane-mbps", type=int, default=153)
     p.add_argument("--cap-gb", type=int, default=800)
     p.add_argument("--wire-gb", type=int, default=1800)
@@ -291,9 +337,18 @@ def main():
     p.add_argument("--front-binary", help=argparse.SUPPRESS)
     p.add_argument("--import-credentials", help=argparse.SUPPRESS)
     p.add_argument("--trial", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     if os.geteuid():
         p.error("root required")
-    deploy(p.parse_args())
+    args = p.parse_args()
+    if args.preflight:
+        if ETC.is_symlink():
+            raise ValueError("Unsafe configuration path")
+        source_files(SOURCE)
+        cfg, _ = inputs(args, live=False)
+        print(cfg["domain"])
+        return
+    deploy(args)
 
 
 if __name__ == "__main__":

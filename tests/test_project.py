@@ -7,8 +7,8 @@ import time
 import unittest
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(root / "src"), str(root / "client")]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client"))
 from decisions import Cache, approved, decide
 from fetch import urlcheck
 from firewall import rules
@@ -42,7 +42,11 @@ class ProfileTest(unittest.TestCase):
                 names.update(g["name"] for g in obj["proxy-groups"])
                 self.assertEqual(len(names), len(obj["proxies"]) + len(obj["proxy-groups"]))
                 for group in obj["proxy-groups"]:
-                    self.assertTrue(group["proxies"] and set(group["proxies"]) <= names)
+                    if "use" in group:
+                        self.assertIn(group["use"], (["DLPool"], ["AutoPool"]))
+                        self.assertIn(group["empty-fallback"], names)
+                    else:
+                        self.assertTrue(group["proxies"] and set(group["proxies"]) <= names)
                 for node in obj["proxies"]:
                     self.assertTrue(node["server"] and not node["skip-cert-verify"])
                     self.assertEqual(node["sni"], cfg["domain"])
@@ -98,7 +102,15 @@ class ProfileTest(unittest.TestCase):
             direct = next(x for x in p["outbounds"] if x["type"] == "direct")
             self.assertEqual(direct["domain_resolver"]["server"], "local-dns")
             self.assertEqual(sum(bool(x.get("race")) for x in p["dns"]["rules"]), 2)
-            self.assertEqual(p["dns"]["rules"][-1]["server"], "cn-reserve")
+            self.assertEqual(p["dns"]["rules"][-5]["server"], "cn-reserve")
+            for rule in p["dns"]["rules"]:
+                if rule.get("server", "").startswith("remote-"):
+                    self.assertTrue(rule["remove_client_subnet"])
+            self.assertEqual(p["dns"]["rules"][-1]["server"], "remote-backup")
+            for server in p["dns"]["servers"]:
+                if server["tag"].startswith("remote-"):
+                    self.assertEqual(server["detour"], "Proxy")
+                    self.assertTrue(server["tls"]["enabled"])
 
     def test_bad_settings(self):
         for k, v in [
@@ -106,6 +118,13 @@ class ProfileTest(unittest.TestCase):
             ("domain", "edge.example.org\nbind *:80"),
             ("label", "a/b"),
             ("lanes", 99),
+            ("lanes", 2.1),
+            ("lane_mbps", True),
+            ("auto_lanes", "false"),
+            ("memory_mib", 0),
+            ("memory_mib", False),
+            ("ipv4", 12345),
+            ("ipv6", "2001:db8::9%zone"),
             ("wire_bytes", 100),
             ("ssh_ports", [443]),
             ("cert_key", "relative"),
@@ -168,6 +187,21 @@ class DecisionTest(unittest.TestCase):
             urlcheck("http://insecure.example.org/")
         with self.assertRaises(ValueError):
             urlcheck("https://169.254.169.254/")
+
+    def test_download_origin_rejects_ambiguous_local_names(self):
+        for host in (
+            "local", "localhost.", "localHost", "example.lan.", "host.home.arpa",
+            "host\u3002local", "100.64.0.1", "224.0.0.1", "[ff02::1]", "127.1",
+            "0177.0.0.1", "2130706433", "0x7f.0.0.1", "127.0.0.1.",
+            "127%2e0%2e0%2e1", "@files.example.com", "host.local\\@files.example.org",
+            "files.example.org\r", "[fe80::1%25wlan0]", "[::ffff:127.0.0.1]",
+        ):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                urlcheck("https://" + host + "/file")
+        for host in ("files.example.org", "files.example.org.", "cdn.example.net:443",
+                     "1.1.1.1", "[2606:4700:4700::1111]"):
+            url = "https://" + host + "/path%20with%20space?token=123"
+            self.assertEqual(urlcheck(url), url)
 
     def test_comparison(self):
         pair = (("same", 40), ("same", 110))

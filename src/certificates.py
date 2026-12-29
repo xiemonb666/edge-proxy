@@ -65,13 +65,18 @@ def status(cfg, *, live=True):
     ).decode("utf-8", "replace")
     fields = dict(s.split("=", 1) for s in raw.splitlines() if "=" in s)
     ts = ssl.cert_time_to_seconds(fields["notAfter"])
+    try:
+        synchronized = Path(cfg["cert_chain"]).read_bytes() == chain
+    except FileNotFoundError:
+        # The deployed chain can remain valid while the issuer replaces or repairs its copy.
+        synchronized = False
     result = dict(
         issuer=fields.get("issuer", ""),
         expires=dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         days=int((ts - time.time()) // 86400),
         managed_by="external",
         renewal=False,
-        synchronized=Path(cfg["cert_chain"]).read_bytes() == chain,
+        synchronized=synchronized,
         tcp_tls=_tcp_tls(domain, _leaf(chain)) if live else "skipped",
     )
     if cfg["cert_chain"] == f"/etc/letsencrypt/live/{domain}/fullchain.pem":
@@ -109,7 +114,7 @@ def renew(cfg):
     current = status(cfg, live=False)
     if not current["synchronized"]:
         raise RuntimeError(
-            "Certificate changed but deploy hook did not finish. Run sudo proxyctl cert"
+            "Certificate source missing or not deployed. Check the source and run sudo proxyctl cert"
         )
     require_live(cfg)
     print("到期检查已完成，证书有效至", current["expires"])

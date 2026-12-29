@@ -178,9 +178,11 @@ def validate_record(record):
     """Reject inconsistent checkpoints before a rollover or recovery."""
     if record["phase"] not in ("trial", "live") or not re.fullmatch(
         r"[0-9]{4}-(?:0[1-9]|1[0-2])", record["month"]
-    ):
+    ) or record["month"].startswith("0000-"):
         raise RuntimeError("Invalid accounting period or phase")
     sealed = record.get("sealed", record["last"])
+    if "pending" in record and type(record["pending"]) is not bool:
+        raise RuntimeError("Invalid pending flag")
     if "sealing" in record and record["sealing"] is not True:
         raise RuntimeError("Invalid seal intent")
     if sum((bool(record.get("pending")), "sealing" in record, "sealed" in record)) > 1:
@@ -189,7 +191,7 @@ def validate_record(record):
         last, bound, cap = record["last"][k], record["grants"][k], record["caps"][k]
         if any(type(n) is not int for n in (last, bound, cap, sealed[k])):
             raise RuntimeError("Invalid accounting counter")
-        if not 0 <= last <= bound <= cap or sealed[k] < last:
+        if not 0 <= last <= sealed[k] <= bound <= cap:
             raise RuntimeError("Inconsistent accounting bounds")
     if type(record["up"]) is not int or not 0 <= record["up"] <= sealed["client"]:
         raise RuntimeError("Invalid upload counter")
@@ -293,9 +295,10 @@ def run(cfg):
             data = publish(used, state)
             try:
                 push(data)
-                lastpush = time.monotonic()
             except OSError:
-                lastpush = 0
+                pass
+            # Publication and quota polling keep independent schedules during outages.
+            lastpush = time.monotonic()
         time.sleep(0.45)
 
 
@@ -355,7 +358,21 @@ def main():
         validate_record(state)
         if state["phase"] != "trial" or "sealed" not in state:
             raise RuntimeError("Commission only once from a stopped test instance")
-        reset(cfg, "live", month(), dict(client=0, wire=state["sealed"]["wire"]), existing())
+        period = month()
+        if period < state["month"]:
+            raise RuntimeError("Clock went backwards")
+        present = existing()
+        wire = 0
+        if period == state["month"]:
+            if state["caps"]["wire"] != cfg["wire_bytes"]:
+                raise RuntimeError("Active month wire limit changed")
+            wire = state["sealed"]["wire"]
+            if present:
+                live = counters()
+                if any(live["grants"][k] > state["grants"][k] for k in KEYS):
+                    raise RuntimeError("Unexpected kernel grant while commissioning")
+                wire = max(wire, live["wire"])
+        reset(cfg, "live", period, dict(client=0, wire=wire), present)
         (ETC / "trial").unlink(missing_ok=True)
     else:
         raise ValueError(action)

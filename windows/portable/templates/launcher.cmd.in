@@ -1,0 +1,74 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+rem Reject malformed quoting before matching the whole option as data.
+set "OPT=invalid"
+set "RAW=invalid"
+call set "OPT=%%*"
+call set RAW=%%*
+setlocal EnableDelayedExpansion
+set "MODE=invalid"
+if not defined OPT set "MODE=run"
+if /i "!OPT!"=="--check" set "MODE=check"
+if /i "!OPT!"==""--check"" set "MODE=check"
+for %%H in (--help -h) do (
+  if /i "!OPT!"=="%%H" set "MODE=help"
+  if /i "!OPT!"==""%%H"" set "MODE=help"
+)
+if "!OPT!"=="/?" set "MODE=help"
+if "!OPT!"==""/?"" set "MODE=help"
+if not "!OPT!"=="!RAW!" set "MODE=invalid"
+set "SAFE_ROOT=!SystemRoot:"=!"
+set "SAFE_USER=!USERPROFILE:"=!"
+if not "!SystemRoot!"=="!SAFE_ROOT!" exit /b 1
+if not "!USERPROFILE!"=="!SAFE_USER!" exit /b 1
+set "EDGE_PROXY_LAUNCHER="
+if "!MODE!"=="run" if not "!EDGE_CONSOLE!"=="1" set "EDGE_PROXY_LAUNCHER=1"
+setlocal DisableDelayedExpansion
+set "OPT="
+set "RAW="
+set "ERRORLEVEL="
+set "EP_RUNTIME="
+set "OLD_CP="
+for /f "tokens=2 delims=:" %%C in ('""%SystemRoot%\System32\chcp.com""') do for %%P in (%%C) do set "OLD_CP=%%P"
+if "%OLD_CP%"=="65001" set "OLD_CP="
+if defined OLD_CP "%SystemRoot%\System32\chcp.com" 65001 >nul
+rem Load UTF-8 messages separately to keep cmd.exe command lines ASCII.
+for /f "usebackq tokens=1,* delims=|" %%A in ("%~f0") do if "%%A"=="::" set "%%B"
+set "STATUS=1"
+if "%MODE%"=="check" goto :start
+
+echo %EP_NAV%
+echo(
+if "%MODE%"=="run" goto :start
+set "STATUS=0"
+if "%MODE%"=="invalid" (
+  >&2 echo %EP_BAD_OPTION%
+  set "STATUS=2"
+)
+echo %EP_USAGE%
+echo %EP_CHECK%
+echo %EP_HELP%
+goto :done
+
+:start
+@@BODY@@
+
+:finish
+if not defined EDGE_PROXY_LAUNCHER goto :done
+@@PAUSE@@
+echo(
+echo %EP_RETURN%
+pause >nul
+@@CLEAN@@
+
+:done
+if defined OLD_CP "%SystemRoot%\System32\chcp.com" %OLD_CP% >nul
+exit /b %STATUS%
+
+::|EP_NAV=Edge Proxy  /  @@TITLE@@
+::|EP_BAD_OPTION=参数无效。请使用以下任一种方式。
+::|EP_USAGE=  双击      @@USAGE@@
+::|EP_CHECK=  --check   @@CHECK@@
+::|EP_HELP=  --help    显示本帮助。
+::|EP_RETURN=按任意键返回。
+@@MESSAGES@@

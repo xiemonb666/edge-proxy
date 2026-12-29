@@ -1,0 +1,217 @@
+"""A local, opt-in helper. Never selects or edits a Clash profile."""
+import base64
+import hashlib
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import socket
+import stat
+import sys
+import tempfile
+
+import yaml
+
+BASE = Path(__file__).resolve().parents[1]
+PROJECT = BASE / 'edge-proxy'
+DATA = Path(os.environ['APPDATA']) / 'io.github.clash-verge-rev.clash-verge-rev'
+CORE = Path(os.environ['ProgramFiles']) / 'Clash Verge' / 'verge-mihomo.exe'
+GATEWAY = '@@DOMAIN@@'
+IPV4 = '@@IPV4@@'
+IPV6 = '@@IPV6@@'
+LOCAL = Path(os.environ['LOCALAPPDATA']) / 'EdgeProxy' / 'calibration'
+PORT = 17890
+PINS = @@PINS@@
+
+
+class Notice(Exception):
+    pass
+
+
+def regular(path, limit):
+    st = path.lstat()
+    if (not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not 0 < st.st_size < limit):
+        raise Notice('文件类型或大小异常，停止读取。')
+    return path
+
+
+def setup():
+    for filename, digest in PINS.items():
+        item = regular(PROJECT / filename, 262144)
+        if hashlib.sha256(item.read_bytes()).hexdigest() != digest:
+            raise Notice('项目文件与此入口不一致。请使用配套版本。')
+    sys.path.insert(0, str(PROJECT / 'client'))
+    import smart
+    return smart
+
+
+def credentials(entries):
+    passwords, servers, ech = {}, set(), set()
+    for node in entries:
+        if not isinstance(node, dict):
+            raise Notice('订阅中的节点格式异常。')
+        kind, password, opts = node.get('type'), node.get('password'), node.get('ech-opts')
+        if (kind not in ('hysteria2', 'anytls') or node.get('sni') != GATEWAY
+                or type(node.get('port')) is not int or node['port'] != 443
+                or node.get('skip-cert-verify') is not False
+                or node.get('server') not in (GATEWAY, IPV4)
+                or not isinstance(password, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', password)
+                or not isinstance(opts, dict) or opts.get('enable') is not True
+                or not isinstance(opts.get('config'), str)):
+            raise Notice('节点身份、证书校验或 ECH 设置异常。已停止。')
+        if passwords.setdefault(kind, password) != password:
+            raise Notice('同一协议出现多组身份。已停止。')
+        servers.add(node['server'])
+        ech.add(opts['config'])
+    if not {GATEWAY, IPV4} <= servers or len(ech) != 1 or len(passwords) != 2:
+        raise Notice('节点地址、协议或 ECH 参数不一致。请更新订阅。')
+    public = ech.pop()
+    try:
+        binary = base64.b64decode(public, validate=True)
+    except ValueError:
+        raise Notice('当前 ECH 参数格式不符。') from None
+    domain = GATEWAY.encode('ascii')
+    if (not 46 <= len(binary) <= 1024 or binary[2:4] != b'\xfe\r'
+            or int.from_bytes(binary[:2], 'big') != len(binary) - 2
+            or int.from_bytes(binary[4:6], 'big') != len(binary) - 6
+            or not binary.endswith(bytes([len(domain)]) + domain + b'\0\0')):
+        raise Notice('当前 ECH 参数格式不符。')
+    return passwords, public
+
+
+def profile():
+    """Rebuild from trusted code. Never forward subscription hooks, URLs or paths."""
+    book = yaml.safe_load(regular(DATA / 'profiles.yaml', 4 * 1024**2).read_bytes())
+    if not isinstance(book, dict) or not book.get('current') or not isinstance(book.get('items'), list):
+        raise Notice('未找到当前订阅。请检查 Clash Verge 的订阅列表。')
+    matches = [e for e in book['items'] if isinstance(e, dict) and e.get('uid') == book['current']]
+    entry = matches[0] if len(matches) == 1 else {}
+    url, filename = entry.get('url'), entry.get('file')
+    origin = isinstance(url, str) and re.fullmatch(
+        r'https://' + re.escape(GATEWAY) + r'/[A-Za-z0-9_-]{43}(?:\?format=(clash|lite|private|private-lite))?', url)
+    if (entry.get('type') != 'remote' or not origin or not isinstance(filename, str)
+            or not re.fullmatch(r'[\w.-]+\.yaml', filename)):
+        raise Notice('仅支持当前选中的 YAML 订阅。已退出，未切换订阅。')
+    raw = yaml.safe_load(regular(DATA / 'profiles' / filename, 131072).read_bytes())
+    return rebuild(raw, origin[1] or 'clash')
+
+
+def rebuild(raw, fmt):
+    from profiles import make
+    from smart import _inline_routes
+
+    expected = {GATEWAY: [IPV4, IPV6] if IPV6 else IPV4}
+    if (not isinstance(raw, dict) or raw.get('mode') != 'rule' or raw.get('hosts') != expected
+            or not isinstance(raw.get('dns'), dict) or raw['dns'].get('use-hosts', True) is not True
+            or not isinstance(raw.get('rule-providers'), dict) or not raw['rule-providers']):
+        raise Notice('网关地址或分流设置不匹配，请更新订阅。')
+    lite = fmt in ('lite', 'private-lite')
+    try:
+        gateway = raw['proxy-groups'][0]['name']
+        if (not isinstance(gateway, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,26}', gateway)
+                or gateway.upper() in ('DIRECT', 'REJECT', 'PASS', 'GLOBAL')):
+            raise ValueError
+        # Verify the complete node and provider structure against this release.
+        trusted = _inline_routes(raw, gateway)
+        pools = trusted['proxy-providers']
+        lanes = pools['DLPool']['payload']
+        if lite != ('AutoPool' not in pools):
+            raise ValueError
+        rate = int(lanes[0].get('down', '0 Mbps').split()[0])
+        entries = trusted['proxies'] + [n for pool in pools.values() for n in pool['payload']]
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        raise Notice('仅支持同版本生成的内置下载池订阅，请更新订阅。') from None
+    passwords, public = credentials(entries)
+    cfg = make(dict(label=gateway, domain=GATEWAY, ipv4=IPV4, ipv6=IPV6,
+                    lanes=len(lanes), lane_mbps=rate, _ech_public=public),
+               lite=lite, private=fmt in ('private', 'private-lite'))
+    for node in cfg['proxies']:
+        node['password'] = passwords[node['type']]
+    for pool in cfg['proxy-providers'].values():
+        for node in pool['payload']:
+            node['password'] = passwords[node['type']]
+    return cfg
+
+
+def seed(cfg):
+    folder = LOCAL / 'rules'
+    folder.mkdir(parents=True, exist_ok=True)
+    for addr in cfg['rule-providers'].values():
+        src = regular(DATA / addr['path'], 16 * 1024**2)
+        dest = folder / src.name
+        if dest.is_file() and regular(dest, 16 * 1024**2).stat().st_mtime >= src.stat().st_mtime:
+            continue
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+            temp = Path(tmp.name)
+        try:
+            shutil.copy2(src, temp)
+            temp.replace(dest)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def main():
+    check = sys.argv[1:] == ['--check']
+    if sys.argv[1:] and not check:
+        raise Notice('请直接双击启动，或使用 --check 检查本机配置。')
+    try:
+        smart = setup()
+        regular(CORE, 250 * 1024**2)
+    except OSError:
+        raise Notice('找不到配套文件或代理内核。请检查工具包和 Clash Verge 安装。') from None
+    try:
+        src = profile()
+    except (OSError, yaml.YAMLError):
+        raise Notice('无法读取当前订阅。请在 Clash Verge 中检查并更新订阅。') from None
+    try:
+        for rec in src['rule-providers'].values():
+            regular(DATA / rec['path'], 16 * 1024**2)
+    except OSError:
+        raise Notice('本机缺少分流规则。请在 Clash Verge 中更新规则后重试。') from None
+    if check:
+        smart.plan(src, ['https://static.example.org/check.txt'], PORT, None)
+        print('PASS  订阅、分流规则缓存和本机方案检查通过。未启动内核。')
+        return
+    print('日常分流由订阅处理，国内直连无需开启此工具。')
+    print(f'仅供手动指定 127.0.0.1:{PORT} 的应用使用，不改系统代理或 TUN。')
+    print('\n请选择专用静态资源主机上的公开 HTTPS 文件，大小不超过 8 KiB。')
+    print('请勿输入登录、支付、私有或带参数的链接。')
+    print('比速时网站可能看到两个出口。选路仅影响该主机的新 TCP 443 连接。')
+    print('若已启用 VPN，直连仍可能经过 VPN。')
+    entry = input('\n公开文件链接（直接回车退出）\n> ').strip()
+    if not entry:
+        return
+    try:
+        cfg, groups, gw, ports = smart.plan(src, [entry], PORT, None)
+    except ValueError:
+        raise Notice('该地址不适用或受到固定规则保护。保持现有分流。') from None
+    try:
+        with socket.socket() as t:
+            t.bind(('127.0.0.1', PORT))
+    except OSError:
+        raise Notice(f'本机端口 {PORT} 不可用。请检查是否已打开另一个比速窗口。') from None
+    seed(cfg)
+    cache = smart.Cache(LOCAL / 'routes.sqlite3')
+    errors = queue.Queue(maxsize=64)
+    activity = queue.Queue(maxsize=64)
+    try:
+        with smart.engine(CORE, None, cfg, errors, groups, LOCAL, activity) as proc:
+            print(f'\n已就绪  127.0.0.1:{PORT}  可在应用中手动指定此代理。')
+            print('默认沿用原规则。5 分钟内匹配 2 次连接后按需比速。')
+            print('退出前请先恢复应用的代理设置，再按 Ctrl+C 停止。')
+            smart.supervise(proc, cfg, groups, gw, ports, [entry], errors, cache, 'desktop', False, activity)
+    finally:
+        cache.close()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print('\n已停止。')
+    except Notice as e:
+        sys.exit(str(e))
+    except Exception:
+        sys.exit('比速未能完成。请检查订阅、规则缓存和端口。未切换系统网络。')

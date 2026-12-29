@@ -76,6 +76,21 @@ BULK = [
     "registry-1.docker.io",
     "production.cloudflare.docker.com",
     "speed.cloudflare.com",
+    # Payload origins. The video player, comments, docs and repository
+    # pages stay on the ordinary low-latency group.
+    "googlevideo.com",
+    "dl.google.com",
+    "dl.googleusercontent.com",
+    "download.visualstudio.microsoft.com",
+    "vscode.download.prss.microsoft.com",
+    "download.docker.com",
+    "download.jetbrains.com",
+    "download-cdn.jetbrains.com",
+    "downloads.sourceforge.net",
+    "dl-cdn.alpinelinux.org",
+    "deb.debian.org",
+    "static.rust-lang.org",
+    "storage.googleapis.com",
 ]
 
 
@@ -87,10 +102,13 @@ def make(settings, lite=False, *, private=False):
     localdns = ["https://223.5.5.5/dns-query#DIRECT", "https://doh.pub/dns-query#DIRECT"]
     worldwide = [f"https://1.1.1.1/dns-query#{gateway}", f"https://8.8.8.8/dns-query#{gateway}"]
     # Keep DNS precedence consistent with routing, including at cold start.
-    policy = {host: ["system"] for host in CONNECTIVITY}
-    policy.update({"rule-set:SitesPrivate": ["system"], "+.cn": localdns[:]})
+    local_names = ["localhost", "+.lan", "+.local", "+.home.arpa"]
+    policy = {host: ["system"] for host in [*local_names, *CONNECTIVITY]}
+    # Share identical resolver lists. YAML can reference one immutable
+    # sequence instead of duplicating every address for every service.
     for host in INTERACTIVE + AUTH_RESOURCES + BULK:
-        policy["+." + host] = worldwide[:]
+        policy["+." + host] = worldwide
+    policy.update({"rule-set:SitesPrivate": ["system"], "+.cn": localdns[:]})
     policy["rule-set:SitesCN"] = localdns[:]
     policy["rule-set:SitesWorld"] = worldwide[:]
     profile = {
@@ -101,7 +119,8 @@ def make(settings, lite=False, *, private=False):
         "log-level": "warning",
         "ipv6": True,
         "tcp-concurrent": True,
-        "unified-delay": True,
+        # One real request per check, including connection establishment.
+        "unified-delay": False,
         "find-process-mode": "off",
         "geodata-mode": False,
         "hosts": {domain: [ip4, ip6] if ip6 else ip4},
@@ -113,10 +132,7 @@ def make(settings, lite=False, *, private=False):
             "fake-ip-range": "198.18.0.1/16",
             "fake-ip-range6": "fdfe:dcba:9876::1/64",
             "fake-ip-filter": [
-                "+.lan",
-                "+.local",
-                "+.home.arpa",
-                "localhost",
+                *local_names,
                 domain,
                 *CONNECTIVITY,
             ],
@@ -140,15 +156,17 @@ def make(settings, lite=False, *, private=False):
         })
     grp = []
 
-    def node(v, kind="H", lane=0):
+    def node(v, kind="H"):
         addr = ip4 if v == 4 else ip6
         label = ("Hysteria 2" if kind == "H" else "AnyTLS") + " · IPv" + str(v)
-        if lane:
-            label = "DL" + str(lane) + " · " + label
+        # Keep one TCP endpoint independent of both DNS and host overrides.
+        prefer = ip6 and not (kind == "A" and v == 4)
+        if prefer:
+            label += " 优先"
         n = {
             "name": label,
             "type": "hysteria2" if kind == "H" else "anytls",
-            "server": addr,
+            "server": domain if prefer else addr,
             "port": 443,
             "sni": domain,
             "password": "@HY@" if kind == "H" else "@AT@",
@@ -156,6 +174,8 @@ def make(settings, lite=False, *, private=False):
             "skip-cert-verify": False,
             "alpn": ["h3"] if kind == "H" else ["h2", "http/1.1"],
         }
+        if prefer:
+            n["ip-version"] = f"ipv{v}-prefer"
         if kind == "A":
             n.update(
                 {
@@ -166,9 +186,7 @@ def make(settings, lite=False, *, private=False):
                 }
             )
         else:
-            n["handshake-timeout"] = 1 if lane else 2
-            if lane and down:
-                n["down"] = f"{down} Mbps"
+            n["handshake-timeout"] = 2
         if settings.get("_ech_public"):
             n["ech-opts"] = {"enable": True, "config": settings["_ech_public"]}
         profile["proxies"].append(n)
@@ -179,7 +197,6 @@ def make(settings, lite=False, *, private=False):
     h6 = node(6)
     a6 = node(6, "A")
     browse = [h4, h6, a4, a6]
-    fast = [node(4 if i % 2 == 0 else 6, "H", i + 1) for i in range(lanes)]
     # The first update must work before the UDP health checks converge.
     # A TCP dial to the TLS name uses the local address list, so fetching
     # rule files has no dependency on DNS policy or an active UDP path.
@@ -190,22 +207,38 @@ def make(settings, lite=False, *, private=False):
     # traffic and the optional pool of independent high-rate sessions.
     adaptive = "DL · Adaptive"
     gentle = "DL · Gentle 3 Mbps"
-    for name in (adaptive, gentle):
-        entry = {**profile["proxies"][1], "name": name, "server": domain, "ip-version": "dual"}
-        if name == gentle:
-            entry["down"] = "3 Mbps"
-        profile["proxies"].append(entry)
+    entry = {**profile["proxies"][1], "name": adaptive, "server": domain, "ip-version": "dual"}
+    profile["proxies"].extend([entry, {**entry, "name": gentle, "down": "3 Mbps"}])
+    # A pool of independent sessions to ONE endpoint. Only the enclosing
+    # fallback group checks a representative lane. Reusing the dual-stack
+    # template avoids a family preference penalty on the download path.
+    payload = [
+        {**entry, "name": f"DL{i + 1} · Hysteria 2 · Dual", **({"down": f"{down} Mbps"} if down else {})}
+        for i in range(lanes)
+    ]
+    profile["proxy-providers"] = {
+        "DLPool": {"type": "inline", "health-check": {"enable": False}, "payload": payload}
+    }
+    # Do not impose a guessed path speed on automatic downloads. Each
+    # independent connection can open a lane. Single requests stay intact.
+    auto = "Parallel" if lite else "On demand"
+    if not lite:
+        profile["proxy-providers"]["AutoPool"] = {
+            "type": "inline",
+            "health-check": {"enable": False},
+            "payload": [{**entry, "name": f"Flow {i + 1} · Dual"} for i in range(lanes)],
+        }
     test = {
         "url": "https://www.gstatic.com/generate_204",
         "expected-status": 204,
-        "interval": 600,
-        "timeout": 1350,
+        "interval": 300,
+        "timeout": 2700,
         "max-failed-times": 2,
         "lazy": True,
     }
     grp.append({"name": "Gateway", "type": "select", "proxies": ["Auto"] + browse})
     grp.append(
-        {"name": "Auto", "type": "fallback", "proxies": ["Low latency", h6, h4, a6, a4], **test}
+        {"name": "Auto", "type": "fallback", "proxies": ["Low latency", a4], **test}
     )
     grp.append(
         {"name": "Low latency", "type": "url-test", "tolerance": 15, "proxies": ["AnyTLS · Dual", h6, h4], **test}
@@ -214,14 +247,14 @@ def make(settings, lite=False, *, private=False):
         {
             "name": "Download",
             "type": "select",
-            "proxies": ["Adaptive transfer", "Fast transfer", gentle, "AnyTLS · Dual"],
+            "proxies": ["Adaptive transfer", "Fast transfer", adaptive, gentle, "AnyTLS · Dual"],
         }
     )
     grp.append(
         {
             "name": "Adaptive transfer",
             "type": "fallback",
-            "proxies": [adaptive, "AnyTLS · Dual", a6, a4],
+            "proxies": [auto, "AnyTLS · Dual", a4],
             **test,
         }
     )
@@ -229,9 +262,8 @@ def make(settings, lite=False, *, private=False):
         {
             "name": "Fast transfer",
             "type": "fallback",
-            "proxies": ["Parallel", fast[1], fast[0], "AnyTLS · Dual", a6, a4],
+            "proxies": ["Parallel", "AnyTLS · Dual", a4],
             **test,
-            "interval": 600,
         }
     )
     grp.append(
@@ -239,11 +271,12 @@ def make(settings, lite=False, *, private=False):
             "name": "Parallel",
             "type": "load-balance",
             "strategy": "round-robin",
-            "proxies": fast,
-            **test,
-            "interval": 600,
+            "use": ["DLPool"],
+            "empty-fallback": "AnyTLS · Dual",
         }
     )
+    if not lite:
+        grp.append({**grp[-1], "name": auto, "use": ["AutoPool"]})
     profile["proxy-groups"] = grp
     rules = [
         "DOMAIN," + domain + ",DIRECT",
@@ -272,12 +305,12 @@ def make(settings, lite=False, *, private=False):
         for net in ["::1/128", "fc00::/7", "fe80::/10", "ff00::/8"]
     )
     rules.extend("DOMAIN," + host + ",DIRECT" for host in CONNECTIVITY)
-    rules.extend(["RULE-SET,SitesPrivate,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT"])
     # Explicit rules keep latency-sensitive requests out of the download pool.
     for host in INTERACTIVE + AUTH_RESOURCES:
         rules.append("DOMAIN-SUFFIX," + host + ",Gateway")
     for host in BULK:
         rules.append("DOMAIN-SUFFIX," + host + ",Download")
+    rules.extend(["RULE-SET,SitesPrivate,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT"])
     # Use a known hostname or an existing IP immediately. Only a hostname
     # missing from both site databases needs a routing-time lookup.
     rules.extend(
@@ -291,17 +324,10 @@ def make(settings, lite=False, *, private=False):
     )
     profile["rules"] = rules
     if not ip6:
-        for n in profile["proxies"]:
-            if n["name"].startswith("DL") and not n["server"]:
-                n["server"] = ip4
-                n["name"] = n["name"].replace("IPv6", "IPv4")
         profile["proxies"] = [n for n in profile["proxies"] if n["server"]]
         for g in grp:
-            g["proxies"] = [
-                x.replace("IPv6", "IPv4") if x.startswith("DL") else x
-                for x in g["proxies"]
-                if x not in (h6, a6)
-            ]
+            if "proxies" in g:
+                g["proxies"] = [x for x in g["proxies"] if x not in (h6, a6)]
         profile["rules"] = [r for r in rules if not r.startswith("IP-CIDR6,/")]
     if gateway != "Gateway":
         profile["proxy-groups"][0]["name"] = gateway
@@ -317,17 +343,17 @@ def render(c):
 RULES = {"geosite": "rule-set", "geoip": "rule-set"}
 
 
-def native(settings, data, tun=True):
+def native(settings, data, tun=True, *, dual_stack=True):
     domain = settings["domain"]
     addresses = [settings["ipv4"]] + ([settings["ipv6"]] if settings.get("ipv6") else [])
     nodes = []
 
-    def add(kind, addr, bulk=False, prefix="", rate=0):
+    def add(kind, addr, bulk=False, prefix="", rate=0, *, dual=False):
         is_h = kind == "hysteria2"
         tag = (
             (prefix or ("DL-" if bulk else ""))
             + ("HY" if is_h else "AT")
-            + str(ipaddress.ip_address(addr).version)
+            + ("-Dual" if dual else str(ipaddress.ip_address(addr).version))
         )
         n = dict(
             type=kind,
@@ -342,6 +368,8 @@ def native(settings, data, tun=True):
                 alpn=["h3"] if is_h else ["h2", "http/1.1"],
             ),
         )
+        if dual:
+            n["domain_resolver"] = dict(server="gateway-hosts", strategy="prefer_ipv4")
         if bulk or rate:
             n["down_mbps"] = rate or settings["lane_mbps"]
         if not is_h:
@@ -361,6 +389,10 @@ def native(settings, data, tun=True):
     adaptive = [add("hysteria2", a, prefix="Adaptive-") for a in addresses]
     gentle = add("hysteria2", addresses[0], prefix="Gentle-", rate=3)
 
+    # Before the first test result, urltest takes the first supported node.
+    # Keep literal-IP choices for forced-family operation and TLS failures.
+    startup = [add("anytls", domain, dual=True)] if dual_stack and len(addresses) == 2 else []
+
     def urltest(tag, choices):
         return dict(
             type="urltest",
@@ -373,9 +405,13 @@ def native(settings, data, tun=True):
         )
 
     outbounds = [
-        dict(type="selector", tag="Proxy", outbounds=["Auto"] + browse + tcp),
-        urltest("Auto", browse + tcp),
-        dict(type="selector", tag="Download", outbounds=["Adaptive transfer", "Fast transfer", gentle] + tcp),
+        dict(type="selector", tag="Proxy", outbounds=["Auto"] + browse + tcp + startup),
+        urltest("Auto", startup + browse + tcp),
+        dict(
+            type="selector",
+            tag="Download",
+            outbounds=["Adaptive transfer", "Fast transfer", gentle] + tcp + startup,
+        ),
         urltest("Adaptive transfer", adaptive + tcp),
         urltest("Fast transfer", bulk + tcp),
         *nodes,
@@ -402,7 +438,22 @@ def native(settings, data, tun=True):
         for k, v in RULES.items()
     ]
     local_suffix = [".lan", ".local", ".home.arpa"]
-    domestic = dict(domain_suffix=[".cn"], rule_set="geosite-cn")
+    domestic = dict(type="logical", mode="or", rules=[
+        dict(domain_suffix=[".cn"]), dict(rule_set="geosite-cn"),
+    ])
+
+    def remote(tag, **match):
+        # Retry transport and server errors only. Neither resolver sees a
+        # client-supplied ECS option, and both travel through the gateway.
+        return [
+            dict(**match, action="evaluate", tag=tag, server="remote-dns",
+                 remove_client_subnet=True, timeout="1500ms"),
+            dict(match_response=tag, response_rcode="NOERROR", action="respond"),
+            dict(match_response=tag, response_rcode="NXDOMAIN", action="respond"),
+            dict(**match, action="route", server="remote-backup",
+                 remove_client_subnet=True, timeout="2s"),
+        ]
+
     dns = {
         "servers": [
             dict(type="local", tag="device-dns"),
@@ -432,11 +483,14 @@ def native(settings, data, tun=True):
                 tls=dict(enabled=True, server_name="cloudflare-dns.com"),
                 detour="Proxy",
             ),
+            dict(
+                type="https", tag="remote-backup", server="8.8.8.8",
+                tls=dict(enabled=True, server_name="dns.google"), detour="Proxy",
+            ),
         ],
         "rules": [
             dict(domain=["localhost", *CONNECTIVITY], domain_suffix=local_suffix, server="device-dns"),
-            dict(domain_suffix=INTERACTIVE + AUTH_RESOURCES + BULK, server="remote-dns",
-                 remove_client_subnet=True),
+            *remote("services", domain_suffix=INTERACTIVE + AUTH_RESOURCES + BULK),
             dict(domain=[domain], server="local-dns", remove_client_subnet=True),
             # Two local resolvers race only for a domestic name. A valid
             # answer wins without waiting for the other provider's timeout.
@@ -468,6 +522,7 @@ def native(settings, data, tun=True):
                 timeout="1500ms",
                 remove_client_subnet=True,
             ),
+            *remote("other"),
         ],
         "strategy": "prefer_ipv4",
         "final": "remote-dns",
@@ -475,6 +530,12 @@ def native(settings, data, tun=True):
         "cache_capacity": 4096,
         "optimistic": dict(enabled=True, timeout="30s"),
     }
+    if startup:
+        # Limit the override to the outbound dialer. No application DNS rule
+        # or public AAAA record is required to resolve the gateway.
+        dns["servers"].append(
+            dict(type="hosts", tag="gateway-hosts", predefined={domain: addresses})
+        )
     rules = [
         dict(port=53, action="hijack-dns"),
         dict(domain=["localhost", *CONNECTIVITY], domain_suffix=local_suffix, outbound="Local"),

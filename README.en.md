@@ -1,6 +1,6 @@
 # Edge Proxy
 
-[简体中文](README.md) · [Release v1.2.1](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.2.1) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
+[简体中文](README.md) · [Release v1.3.0](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.3.0) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
 
 A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. It serves Hysteria 2 over UDP and AnyTLS over TCP on port 443. The console runs over SSH. Each device can receive its own revocable subscription and both transports share a monthly data budget.
 
@@ -11,10 +11,13 @@ A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. I
 
 Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public service name. It remains visible along with the IP, packet lengths and timing. Plain URI lists and older profiles do not carry these ECH settings. Refresh an existing subscription after upgrading.
 
-## Changes in v1.2.1
+## Changes in v1.3.0
 
-- The Download selector defaults to an independent adaptive path. Fast transfer keeps the earlier parallel pool for high-capacity networks. A low-bandwidth Hysteria 2 option targets 3 Mbps on constrained links. Keep certificate verification enabled. Verify the current selection after updating.
-- The file client backs off after repeated transport failures, respects partial progress with a new worker count and uses throughput from the same file to assess slow ranges. This does not change browser download behavior.
+- Keep the default Download selector. Identified downloads, package distribution and video segments use an independent pool of adaptive sessions. The full profile supports two to ten lanes. Lite uses two lanes. Separate connections can share the available capacity. A single encrypted request stays intact. TCP is available as a fallback when UDP fails.
+- Dual-stack Mihomo profiles use address preferences and a local gateway host mapping, with a separate IPv4 TCP endpoint. Regional domain and IP rules remain in place. Update the existing remote profile after upgrading. Check application overrides if a mobile client still shows old entries.
+- Installation sizes the session pools, socket buffers and per-queue budgets using visible CPU, memory, cgroup limits and TX queues. The advertised NIC speed does not set the WAN rate. Existing manual lane counts are retained on upgrade.
+- A [Windows console builder](windows/portable/README.md) prepares eight local tools from public source using a previously verified SSH host key. It compiles the C# menu locally and leaves the key directory empty. Keep generated kits private.
+- Additional changes cover TLS half-close handling, DNS failover, bounded retry admission for the range client and batched SQLite reads for optional routing checks. See the [measurement conditions](docs/validation.md) for limitations.
 
 ## Changes in v1.2
 
@@ -27,10 +30,10 @@ Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public s
 
 The installer builds the standard-library TLS service using a SHA-256 checked Go 1.27.5 toolchain in a temporary directory. Use a dedicated Ubuntu Server 24.04 machine with systemd and a domain pointing directly to its public IPv4 address. An optional AAAA record must lead to a working IPv6 address on the same server. Retain SSH and console recovery access. Allow TCP 80 for HTTP-01 renewal, TCP 443 and UDP 443 in the cloud firewall. The installer changes local firewall rules and network settings. Take a snapshot before installation. Existing public services may become inaccessible.
 
-The command below downloads the v1.2.1 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
+The command below downloads the v1.3.0 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.2.1/edge-proxy-install.sh' -o "$f"; echo 'a9eaf6c6f8f0e44bc8936e97cbddbaa931d6982d1d56c1a85385f79b128a47a8  '"$f" | sha256sum -c -; sudo bash "$f")
+(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.3.0/edge-proxy-install.sh' -o "$f"; echo '0f60f6b89c639523e783bd8156ab91205cbe9b626b74db40ae6d5cf49c89c2f1  '"$f" | sha256sum -c -; sudo bash "$f")
 ```
 
 Alternatively, unpack the source archive and run `sudo bash install.sh`. For an existing installation the installer preserves credentials, settings and the monthly ledger and briefly restarts services. New installations use Certbot with a deployment hook. A certificate supplied using `--cert-chain` and `--cert-key` requires a separate renewal job maintained by the operator.

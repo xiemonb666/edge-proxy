@@ -86,9 +86,9 @@ class Regional(unittest.TestCase):
                     else:
                         profile = yaml.safe_load(body)
                         self.assertEqual(name.startswith("private"), "fallback" not in profile["dns"])
-                        self.assertEqual(len(profile["proxies"]),
-                                         (7 if cfg["ipv6"] else 5)
-                                         + (2 if "lite" in name else cfg["lanes"]))
+                        self.assertEqual(len(profile["proxies"]), 7 if cfg["ipv6"] else 5)
+                        pool = profile["proxy-providers"]["DLPool"]
+                        self.assertEqual(len(pool["payload"]), 2 if "lite" in name else cfg["lanes"])
             self.assertEqual(len(sizes), 1)
             self.assertLessEqual(sizes.pop(), 28672)
 
@@ -102,13 +102,24 @@ class Regional(unittest.TestCase):
                     self.assertEqual(g["Download"]["type"], "select")
                     self.assertEqual(g["Download"]["proxies"][0], "Adaptive transfer")
                     primary, backup = g["Adaptive transfer"]["proxies"][:2]
-                    self.assertNotIn("down", nodes[primary])
-                    self.assertEqual(nodes[primary]["type"], "hysteria2")
+                    pool = p["proxy-providers"][g[primary]["use"][0]]
+                    for node in pool["payload"]:
+                        self.assertNotIn("down", node)
+                        self.assertEqual(node["type"], "hysteria2")
+                        self.assertEqual(node["ip-version"], "dual")
                     self.assertEqual(nodes[backup]["type"], "anytls")
                     self.assertEqual(nodes["DL · Gentle 3 Mbps"]["down"], "3 Mbps")
                     self.assertEqual(g["Fast transfer"]["proxies"][0], "Parallel")
-                    for n in g["Parallel"]["proxies"]:
-                        self.assertEqual(nodes[n].get("down"), None if lite else "153 Mbps")
+                    self.assertEqual(g["Parallel"]["use"], ["DLPool"])
+                    self.assertNotIn("url", g["Parallel"])
+                    pool = p["proxy-providers"]["DLPool"]
+                    self.assertEqual(pool["type"], "inline")
+                    self.assertEqual(pool["health-check"], {"enable": False})
+                    self.assertIs(p["unified-delay"], False)
+                    for lane in pool["payload"]:
+                        self.assertEqual(lane.get("down"), None if lite else "153 Mbps")
+                        self.assertEqual(lane["ip-version"], "dual")
+                        self.assertEqual(lane["server"], v["domain"])
             native_nodes = {n["tag"]: n for n in native(v, credentials(), True)["outbounds"]}
             self.assertEqual(native_nodes["Download"]["outbounds"][0], "Adaptive transfer")
             for n in native_nodes["Adaptive transfer"]["outbounds"]:

@@ -15,7 +15,8 @@ import stat
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -25,27 +26,44 @@ MIB = 1048576
 
 
 def urlcheck(url):
+    """Validate the requested origin on every redirect, without a local DNS lookup."""
+    if not isinstance(url, str) or re.search(r"[\x00-\x20\x7f\\]", url):
+        raise ValueError("Expected a public HTTPS resource")
     u = urlsplit(url)
-    host = u.hostname or ""
+    host = (u.hostname or "").removesuffix(".")
     if (
         u.scheme != "https"
         or not host
-        or u.username
-        or u.password
+        or host.endswith(".")
+        or u.username is not None
+        or u.password is not None
         or u.port not in (443, None)
+        or "%" in u.netloc
         or u.fragment
     ):
         raise ValueError("Expected a public HTTPS resource")
-    if host in ("localhost", "localhost.") or host.endswith(
-        (".local", ".lan", ".internal", ".localhost", ".home.arpa")
-    ):
-        raise ValueError("Local resource not allowed")
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
-        addr = None
-    if addr and not addr.is_global:
-        raise ValueError("Non-public address")
+        # Reject local destinations after IDNA normalization. A full-width
+        # dot or letter must not turn an unchecked name into a local destination.
+        try:
+            name = host.encode("idna").decode("ascii").lower().removesuffix(".")
+        except UnicodeError as exc:
+            raise ValueError("Invalid hostname") from exc
+        if (
+            "." not in name
+            or name.endswith((".local", ".lan", ".internal", ".localhost", ".home.arpa"))
+            or name == "home.arpa"
+            or len(name) > 253
+            or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                   for part in name.split("."))
+            or re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", name.rsplit(".", 1)[-1])
+        ):
+            raise ValueError("Local or ambiguous hostname not allowed")
+    else:
+        if not addr.is_global or addr.is_multicast:
+            raise ValueError("Non-public address")
     return url
 
 
@@ -55,8 +73,10 @@ def session(proxy):
         u.scheme not in ("http", "socks5h")
         or u.hostname not in ("127.0.0.1", "::1")
         or not u.port
-        or u.username
-        or u.password
+        or u.username is not None
+        or u.password is not None
+        or u.query or u.fragment
+        or u.path not in ("", "/")
     ):
         raise ValueError("Provide a loopback HTTP or SOCKS5H proxy")
     s = requests.Session()
@@ -75,7 +95,9 @@ def request(s, method, url, headers=None):
             headers=headers,
             timeout=(7, 6),
             allow_redirects=False,
-            stream=True,
+            # A HEAD has no body. Complete it so the first same-host GET
+            # can reuse the proxy tunnel and verified TLS connection.
+            stream=method != "HEAD",
         )
         if (
             resp.status_code not in (301, 302, 303, 307, 308)
@@ -88,8 +110,9 @@ def request(s, method, url, headers=None):
     raise ValueError("Excessive redirects")
 
 
-def metadata(s, url, expected):
+def metadata(s, url, expected, *, ask_sha256=None):
     with request(s, "HEAD", url) as resp:
+        _check_busy(resp)
         if "X-Linked-Size" in resp.headers and resp.is_redirect:
             size = int(resp.headers["X-Linked-Size"])
             candidate = resp.headers.get("X-Linked-ETag", "").strip('"').lower()
@@ -100,8 +123,11 @@ def metadata(s, url, expected):
             target = resp.url
         else:
             raise ValueError("Expected public HEAD metadata with a length")
-    if expected and candidate and re.fullmatch("[a-f0-9]{64}", candidate) and expected != candidate:
+    published = re.fullmatch("[a-f0-9]{64}", candidate)
+    if expected and published and expected != candidate:
         raise ValueError("Expected hash disagrees with the publisher")
+    if not expected and not published and size > 0 and ask_sha256 is not None:
+        expected = ask_sha256()
     digest = (expected or candidate).lower()
     if not re.fullmatch("[a-f0-9]{64}", digest) or size <= 0:
         raise ValueError("Pass --sha256 with the published file hash")
@@ -110,9 +136,11 @@ def metadata(s, url, expected):
 
 def digest_file(path):
     h = hashlib.sha256()
+    # Re-read the entire on-disk file, reusing one buffer for every block.
+    block = memoryview(bytearray(512 * 1024))
     with path.open("rb") as stream:
-        for b in iter(lambda: stream.read(2 * MIB), b""):
-            h.update(b)
+        while size := stream.readinto(block):
+            h.update(block[:size])
     return h.hexdigest()
 
 
@@ -182,15 +210,116 @@ class _IncompleteRange(_RetryRange):
     """The remote peer stopped before the promised range ended."""
 
 
+class _ExpiredTarget(_RetryRange):
+    """A redirected download needs a new public resolution."""
+
+
+class _ServerBusy(_RetryRange):
+    def __init__(self, status, pause):
+        super().__init__(f"Server returned HTTP {status}. Retry later.")
+        self.status = status
+        self.pause = pause
+
+
+MAX_PAUSE = 30
+
+
+def _check_busy(response):
+    status = response.status_code
+    if status not in (408, 429, 500, 502, 503, 504):
+        return
+    value = response.headers.get("Retry-After", "").strip()
+    pause = 1 if status == 429 else 0
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        pause = int(digits or "0") if len(digits) <= 2 else MAX_PAUSE + 1
+    elif value:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is not None:
+                pause = max(0, date.timestamp() - time.time())
+        except (ValueError, OverflowError, OSError, TypeError):
+            pass
+    raise _ServerBusy(status, pause)
+
+
 def _transient(exc):
     errors = requests.exceptions
-    return isinstance(
-        exc, (_IncompleteRange, errors.Timeout, errors.ConnectionError, errors.ChunkedEncodingError)
-    ) and not isinstance(exc, errors.SSLError)
+    transient = (
+        _IncompleteRange,
+        _ServerBusy,
+        errors.Timeout,
+        errors.ConnectionError,
+        errors.ChunkedEncodingError,
+    )
+    return isinstance(exc, transient) and not isinstance(exc, errors.SSLError)
 
 
 class _TransferStopped(Exception):
     """The originating exception is reported by another worker."""
+
+
+def _read_metadata(s, url, expected, stop, ask_sha256=None):
+    # Initial lookup and refresh have their own small, bounded retry budget.
+    for attempt in range(3):
+        try:
+            if ask_sha256 is not None:
+                return metadata(s, url, expected, ask_sha256=ask_sha256)
+            return metadata(s, url, expected)
+        except (requests.RequestException, _ServerBusy) as exc:
+            pause = exc.pause if isinstance(exc, _ServerBusy) else 0
+            if not _transient(exc) or attempt == 2 or pause > MAX_PAUSE:
+                raise
+            if stop.wait(max(pause, retry_delay(attempt, True))):
+                raise _TransferStopped
+
+
+class _Source:
+    """One download's signed location. Only one worker resolves an expired link."""
+
+    def __init__(self, origin, url, expected, ask_sha256=None):
+        self.origin = origin
+        self.url = url
+        self._lock = threading.Lock()
+        self._expired = False
+        self._target, self.total, self.digest = _read_metadata(
+            origin, url, expected, threading.Event(), ask_sha256
+        )
+
+    @contextmanager
+    def get(self, s, window, via_origin, headers):
+        while True:
+            with window.slot() as epoch:
+                with self._lock:
+                    if not window.admitted(epoch):
+                        continue
+                    if self._expired:
+                        try:
+                            fresh, total, digest = _read_metadata(
+                                s, self.url, self.digest, window.stopped
+                            )
+                            if (total, digest) != (self.total, self.digest):
+                                raise ValueError("File changed during transfer")
+                        except Exception:
+                            window.cancel()
+                            raise
+                        # Some intermediaries keep returning the same stale redirect.
+                        self._target = self.url if fresh == self._target else fresh
+                        self._expired = False
+                    target = self.url if via_origin else self._target
+                # Concurrent GETs may have reduced the window or set Retry-After
+                # during refresh. Release this slot before rejoining the queue.
+                if not window.admitted(epoch):
+                    continue
+                with request(s, "GET", target, headers) as response:
+                    _check_busy(response)
+                    if target != self.url and response.status_code in (401, 403, 410):
+                        with self._lock:
+                            if self._target == target:
+                                self._expired = True
+                        raise _ExpiredTarget("Redirected download refused")
+                    yield response
+                    return
 
 
 class TransferWindow:
@@ -206,6 +335,8 @@ class TransferWindow:
         self._suspect = self._failed_width = 0
         self._rounds = 1
         self._next_growth = 0
+        self._resume_at = 0
+        self.max_slot_wait = 0
         self._clock = clock
         self._transient = transient
 
@@ -214,28 +345,54 @@ class TransferWindow:
             self.stopped.set()
             self._cv.notify_all()
 
+    def admitted(self, epoch):
+        with self._cv:
+            if self.stopped.is_set():
+                raise _TransferStopped
+            return epoch == self._epoch and self._clock() >= self._resume_at
+
     @contextmanager
     def slot(self):
         with self._cv:
-            self._cv.wait_for(lambda: self.stopped.is_set() or self._active < self.limit)
+            entered = self._clock()
+            while not self.stopped.is_set():
+                now = self._clock()
+                remaining = self._resume_at - now
+                if remaining <= 0 and self._active < self.limit:
+                    break
+                self._cv.wait(remaining if remaining > 0 else None)
             if self.stopped.is_set():
                 raise _TransferStopped
+            self.max_slot_wait = max(self.max_slot_wait, now - entered)
             self._active += 1
             epoch = self._epoch
-        ok = congested = False
+        ok = congested = explicit = False
+        pause = 0
         try:
-            yield
+            yield epoch
             ok = True
         except Exception as exc:
             congested = self._transient(exc)
+            if isinstance(exc, _ServerBusy):
+                pause = exc.pause
+                explicit = exc.status == 429 or pause > 0
             raise
         finally:
             with self._cv:
                 self._active -= 1
+                if pause > MAX_PAUSE:
+                    self.stopped.set()
+                elif pause:
+                    self._resume_at = max(self._resume_at, self._clock() + pause)
                 if epoch == self._epoch and not self.stopped.is_set():
                     # A single bad connection on an otherwise healthy fast link
                     # does not halve all traffic. Forget it after one clean wave.
-                    if congested and self.limit == self.ceiling >= 4 and not self._suspect:
+                    if (
+                        congested
+                        and not explicit
+                        and self.limit == self.ceiling >= 4
+                        and not self._suspect
+                    ):
                         self._suspect = self.limit
                     elif congested:
                         self._suspect = 0
@@ -248,6 +405,8 @@ class TransferWindow:
                         self._epoch += 1
                         self._successes = 0
                         self._next_growth = self._clock() + 2
+                    elif ok and self._clock() < self._resume_at:
+                        pass  # The slot was withdrawn or completed during a shared pause.
                     elif ok and self._suspect:
                         self._suspect -= 1
                     elif ok and self.limit < self.ceiling:
@@ -372,17 +531,58 @@ def save_prefix(fp, slots, idx, length):
         slots[idx] = start + len(name)
 
 
+def _destination(dest):
+    dest = Path(dest)
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError("Destination already exists")
+    return dest
+
+
+@contextmanager
+def prepare(url, proxy, *, ask_sha256=None):
+    """Preview one public file and bind its verified metadata to a one-shot save."""
+    with session(proxy) as s:
+        opened = time.monotonic()
+        source = _Source(s, url, "", ask_sha256)
+        total, digest = source.total, source.digest
+        s.cookies.clear()
+
+        def save(dest):
+            nonlocal source
+            current, source = source, None
+            if current is None:
+                raise ValueError("Preview already used or closed")
+            dest = _destination(dest)
+            start = time.monotonic()
+            # Do not count the folder picker as transfer time. Recheck older
+            # previews against their original size and SHA before writing.
+            if start - opened >= 60:
+                current = _Source(s, url, digest)
+                if (current.total, current.digest) != (total, digest):
+                    raise ValueError("File changed during preview")
+            return _download(current, proxy, dest, None, None, False, start)
+
+        try:
+            yield total, digest, save
+        finally:
+            source = None
+            s.cookies.clear()
+
+
 def fetch(url, proxy, dest, expected="", jobs=None, part_mib=None, detail=False):
     if (jobs is not None and not 1 <= jobs <= 12) or (
         part_mib is not None and not 1 <= part_mib <= 128
     ):
         raise ValueError("Invalid concurrency or part size")
     start = time.monotonic()
-    dest = Path(dest)
-    if dest.exists() or dest.is_symlink():
-        raise FileExistsError("Destination already exists")
+    dest = _destination(dest)
     with session(proxy) as s:
-        target, total, digest = metadata(s, url, expected.lower())
+        source = _Source(s, url, expected.lower())
+        return _download(source, proxy, dest, jobs, part_mib, detail, start)
+
+
+def _download(source, proxy, dest, jobs, part_mib, detail, start):
+    total, digest = source.total, source.digest
     # Avoid a final round where all but one or two lanes sit idle.
     # A resumed download keeps the original range layout even if concurrency changes.
     keep_layout = part_mib is None
@@ -426,15 +626,12 @@ def fetch(url, proxy, dest, expected="", jobs=None, part_mib=None, detail=False)
                 raise OSError("Checkpoint initialization failed")
             prefixes, slots = {}, {}
         result = _transfer(
-            url,
+            source,
             proxy,
             dest,
             jobs,
             detail,
             start,
-            target,
-            total,
-            digest,
             part,
             temp,
             fp,
@@ -454,21 +651,19 @@ def fetch(url, proxy, dest, expected="", jobs=None, part_mib=None, detail=False)
 
 
 def _transfer(
-    url,
+    source,
     proxy,
     dest,
     jobs,
     detail,
     start,
-    target,
-    total,
-    digest,
     part,
     temp,
     fp,
     prefixes,
     slots,
 ):
+    total, digest = source.total, source.digest
     count = (total + part - 1) // part
     done = {i for i, n in prefixes.items() if n == min(part, total - i * part)}
     # Separate streams provide bounded read-ahead. No changes to live HTTP
@@ -476,14 +671,16 @@ def _transfer(
     window = TransferWindow(jobs, _transient)
     stop = window.stopped
     mutex = threading.Lock()
-    stats = {"received": 0, "first": None, "retries": 0}
+    stats = {"received": 0, "first": None, "first_chunk": None, "retries": 0}
     timing = []
     reference_rates = []
     deferred = []
     todo = iter(i for i in range(count) if i not in done)
 
-    def worker():
-        with session(proxy) as s, temp.open("r+b", buffering=0) as f:
+    def worker(index):
+        # The HEAD session is handed to exactly one worker, never shared.
+        client = nullcontext(source.origin) if index == 0 else session(proxy)
+        with client as s, temp.open("r+b", buffering=0) as f:
             safe_partial(temp, f)
             while not stop.is_set():
                 with mutex:
@@ -497,6 +694,7 @@ def _transfer(
                 saved = initial = cur
                 begun = time.monotonic()
                 first = None
+                expired = False
                 try:
                     for attempt in range(6):
                         try:
@@ -504,13 +702,15 @@ def _transfer(
                                 return
                             h = {"Range": f"bytes={cur}-{hi - 1}"}
                             if attempt:
-                                # Rebind through the next download lane. The original token
-                                # may have expired, so use the public URL from the third try.
+                                # Rebind through the next download lane.
                                 s.close()
                                 with mutex:
                                     stats["retries"] += 1
                             from_byte = cur
-                            with window.slot(), request(s, "GET", target if attempt < 2 else url, h) as r:
+                            # After two ordinary failures try resolving via GET.
+                            # A refreshed HEAD already supplied a new signed link.
+                            via_origin = attempt >= 2 and not expired
+                            with source.get(s, window, via_origin, h) as r:
                                 if (
                                     r.status_code != 206
                                     or r.headers.get("Content-Range")
@@ -531,6 +731,10 @@ def _transfer(
                                 for buf in r.iter_content(128 * 1024):
                                     if stop.is_set():
                                         return
+                                    if detail and buf and stats["first_chunk"] is None:
+                                        with mutex:
+                                            if stats["first_chunk"] is None:
+                                                stats["first_chunk"] = time.monotonic()
                                     if cur + len(buf) > hi or f.write(buf) != len(buf):
                                         raise IOError("Invalid write")
                                     cur += len(buf)
@@ -555,7 +759,7 @@ def _transfer(
                         except _TransferStopped:
                             return
                         except (requests.RequestException, _RetryRange, ValueError) as exc:
-                            if isinstance(exc, requests.exceptions.SSLError):
+                            if isinstance(exc, requests.exceptions.SSLError) or stop.is_set():
                                 window.cancel()
                                 raise
                             delay = retry_delay(attempt, _transient(exc))
@@ -569,7 +773,8 @@ def _transfer(
                                             return
                                 window.cancel()
                                 raise
-                            if stop.wait(delay):
+                            expired = isinstance(exc, _ExpiredTarget)
+                            if stop.wait(0 if expired else delay):
                                 return
                 finally:
                     if saved < cur < hi:
@@ -591,7 +796,7 @@ def _transfer(
                     done.add(idx)
 
     with cf.ThreadPoolExecutor(min(jobs, count)) as pool:
-        jobs_list = [pool.submit(worker) for _ in range(min(jobs, count))]
+        jobs_list = [pool.submit(worker, i) for i in range(min(jobs, count - len(done)))]
         try:
             for future in cf.as_completed(jobs_list):
                 future.result()
@@ -622,7 +827,14 @@ def _transfer(
         first_s=round((stats["first"] or start) - start, 3),
         Mbps=round(stats["received"] * 8 / 1e6 / elapsed, 2),
         finished_s=round(time.monotonic() - start, 3),
-        **({"parts": timing} if detail else {}),
+        **(
+            dict(
+                parts=timing,
+                first_chunk_s=round((stats["first_chunk"] or start) - start, 3),
+                max_slot_wait_s=round(window.max_slot_wait, 3),
+            )
+            if detail else {}
+        ),
     )
 
 

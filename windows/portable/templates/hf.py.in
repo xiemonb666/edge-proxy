@@ -1,0 +1,461 @@
+"""Local Windows launcher for the audited Edge Proxy range downloader."""
+import errno
+import getpass
+import hashlib
+import importlib.util
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import threading
+import time
+import unicodedata
+from urllib.parse import quote, unquote, urlsplit
+import tkinter as tk
+from tkinter import filedialog
+
+import psutil
+import requests
+import yaml
+
+BASE = Path(__file__).resolve().parent
+MODULE = BASE.parent / 'edge-proxy' / 'client' / 'fetch.py'
+HASH = '@@FETCH@@'
+PROFILE = (Path(os.environ['APPDATA']) / 'io.github.clash-verge-rev.clash-verge-rev'
+           / 'clash-verge.yaml')
+
+
+class Notice(Exception):
+    pass
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def ask_sha256():
+    print('文件页没有 SHA-256。请粘贴可信发布者提供的摘要。')
+    while True:
+        expected = input('SHA-256，直接回车退出\n> ').strip().lower()
+        if not expected:
+            raise _Cancelled
+        if re.fullmatch('[0-9a-f]{64}', expected):
+            return expected
+        print('需要 64 个十六进制字符，请重新输入。')
+
+
+def load_core():
+    if not MODULE.is_file() or hashlib.sha256(MODULE.read_bytes()).hexdigest() != HASH:
+        raise Notice('找不到下载器或其内容已更改，请重新解压完整管理包。')
+    spec = importlib.util.spec_from_file_location('edge_range_fetch', MODULE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def read_profile():
+    try:
+        cfg = yaml.safe_load(PROFILE.read_bytes())
+    except (OSError, yaml.YAMLError, UnicodeError):
+        raise Notice('无法读取 Clash Verge 运行配置，请先启动客户端并检查配置。') from None
+    if not isinstance(cfg, dict):
+        raise Notice('Clash Verge 运行配置无效，请检查当前订阅。')
+    return cfg
+
+
+def local_port(cfg=None):
+    if cfg is None:
+        cfg = read_profile()
+    port = cfg.get('mixed-port') or cfg.get('port')
+    if (type(port) is not int or not 0 < port <= 65535 or cfg.get('authentication')
+            or cfg.get('mode') != 'rule'):
+        raise Notice('请检查 Verge 的规则模式和本机混合端口设置。没有改动你的网络。')
+    nodes, rules = cfg.get('proxies'), cfg.get('rules')
+    if (not isinstance(nodes, list) or not isinstance(rules, list)
+            or not any(isinstance(n, dict) and n.get('sni') == '@@DOMAIN@@'
+                       and n.get('type') == 'hysteria2' for n in nodes)
+            or 'DOMAIN-SUFFIX,huggingface.co,Download' not in rules):
+        raise Notice('当前运行配置中没有匹配的下载策略。工具不会替你切换订阅。')
+    try:
+        listeners = psutil.net_connections(kind='tcp')
+    except (psutil.Error, OSError):
+        raise Notice('无法检查本机监听端口，请确认 Verge 内核正在运行。') from None
+    for row in listeners:
+        if (row.status == 'LISTEN' and row.laddr.port == port
+                and row.laddr.ip in ('127.0.0.1', '0.0.0.0') and row.pid):
+            try:
+                if psutil.Process(row.pid).name().lower() in ('verge-mihomo.exe', 'verge-mihomo-alpha.exe'):
+                    return port
+            except psutil.Error:
+                continue
+    raise Notice('未确认运行中的 Verge 内核监听该端口。请检查内核状态。')
+
+
+MODEL_TYPES = ('.safetensors', '.bin', '.onnx', '.gguf', '.model', '.ggml', '.pt',
+               '.pth', '.ckpt', '.msgpack', '.h5', '.tflite', '.onnx_data', '.data', '.npz')
+DATA_TYPES = ('.parquet', '.arrow', '.feather', '.orc', '.avro', '.json', '.jsonl',
+              '.ndjson', '.csv', '.tsv', '.txt', '.xml', '.yaml', '.yml', '.npy',
+              '.hdf5', '.hdf', '.tfrecord', '.tfrecords', '.tar', '.zip', '.7z',
+              '.rar', '.tgz', '.tbz2', '.txz', '.gz', '.bz2', '.xz', '.zst', '.zstd',
+              '.lz4', '.br', '.warc', '.mcap', '.webp', '.jpg', '.jpeg', '.png',
+              '.wav', '.flac', '.mp3', '.mp4', '.webm')
+RESERVED = re.compile(r'(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])', re.I)
+
+
+def unsafe_name(name):
+    return (name.endswith((' ', '.')) or RESERVED.fullmatch(name.split('.')[0].rstrip())
+            or (hasattr(os.path, 'isreserved') and os.path.isreserved(name)))
+
+
+def normalize(raw):
+    if len(raw) > 2048 or re.search(r'[\x00-\x1f\x7f]', raw):
+        raise Notice('请使用公开文件的 HTTPS 链接。')
+    try:
+        u = urlsplit(raw.strip())
+    except ValueError:
+        raise Notice('无法识别链接。请复制公开文件页地址。') from None
+    if (u.scheme != 'https' or u.netloc.lower() != 'huggingface.co' or
+            u.query not in ('', 'download=true', 'download=1') or u.fragment):
+        raise Notice('只接受 huggingface.co 公开文件页。请勿粘贴令牌或临时签名地址。')
+    path = u.path.split('/')[1:]
+    dataset = path[:1] == ['datasets']
+    start = int(dataset)
+    slot = next((i for i in (start+2, start+1)
+                 if len(path) >= i+3 and path[i] in ('resolve', 'blob')), None)
+    if slot is None or (not dataset and path[0].lower() in ('spaces', 'datasets', 'api')):
+        raise Notice('请复制模型或数据集单个文件的 /blob/ 或 /resolve/ 链接。')
+    path[slot] = 'resolve'
+    for i, item in enumerate(path):
+        # A branch such as refs%2Fconvert%2Fparquet is one URL component.
+        try:
+            value = unquote(item, errors='strict')
+        except UnicodeError:
+            raise Notice('文件路径编码无效。') from None
+        if start <= i < slot and not re.fullmatch(r'[\w-][\w.-]{0,95}', item, re.ASCII):
+            raise Notice('仓库名称无效。')
+        parts = value.split('/') if i == slot + 1 else [value]
+        for part in parts:
+            if (not re.fullmatch(r'[\w. +()@=-]{1,180}', part) or unsafe_name(part)
+                    or part.startswith(' ') or len(part.encode('utf-16-le')) > 480):
+                raise Notice('路径或文件名不受支持，请复制仓库原始链接。')
+        path[i] = quote(value, safe='+()@=')
+    name = unquote(path[-1])
+    # Accept numbered volumes like .tar.zst.001, .zip.01, .jsonl.gz.part01.
+    stem = re.sub(r'\.(?:part[-_]?)?\d{2,6}$', '', name.lower())
+    if not stem.endswith(MODEL_TYPES + (DATA_TYPES if dataset else ())):
+        raise Notice('仅支持公开模型权重及数据集文件。分卷请逐个下载。')
+    return 'https://huggingface.co/' + '/'.join(path), name
+
+
+def ask_link():
+    print('\n粘贴 Hugging Face 单个公开文件的 /blob/ 或 /resolve/ 链接。')
+    print('请勿输入令牌或签名链接。直接回车退出。')
+    hidden = os.name == 'nt' and sys.stdin.isatty() and sys.stdin is sys.__stdin__
+    while True:
+        raw = getpass.getpass('链接（输入隐藏）> ') if hidden else input('链接 > ')
+        raw = raw.strip(' ')
+        if not raw:
+            raise _Cancelled
+        if len(raw) > 1 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+            raw = raw[1:-1]
+        try:
+            return normalize(raw)
+        except Notice as exc:
+            print(exc)
+
+
+def choose_dir():
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        initial = Path.home() / 'Downloads'
+        return filedialog.askdirectory(title='选择本机保存目录，校验已有文件或开始下载', mustexist=True,
+                                       initialdir=str(initial if initial.exists() else Path.home()), parent=root)
+    finally:
+        root.destroy()
+
+
+def reparse(info):
+    return (stat.S_ISLNK(info.st_mode) or
+            getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def local_dir(folder):
+    path = Path(folder)
+    if (not path.is_absolute() or str(path).startswith(('\\\\', '//')) or
+            any(unsafe_name(piece) for piece in path.parts[1:])):
+        raise Notice('请选择本机已有的文件夹，不支持网络路径或特殊路径。')
+    if os.name == 'nt':
+        import ctypes
+        if (not re.fullmatch(r'[a-zA-Z]:', path.drive) or
+                ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6)):
+            raise Notice('请选择本机磁盘上的文件夹。')
+    for parent in (*reversed(path.parents), path):
+        info = parent.lstat()
+        if reparse(info) or not stat.S_ISDIR(info.st_mode):
+            raise Notice('请选择本机普通文件夹，不支持链接或目录联接。')
+    return path
+
+
+def file_info(path, *, partial=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if reparse(info) or not stat.S_ISREG(info.st_mode) or (partial and info.st_nlink != 1):
+        raise Notice('目标或断点路径异常。请改用本机普通文件夹。')
+    return info
+
+
+def amount(value):
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if value < 1024 or unit == 'TiB':
+            return f'{value:.0f} B' if unit == 'B' else f'{value:.2f} {unit}'
+        value /= 1024
+
+
+def duration(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return (f'{hours}:' if hours else '') + f'{minutes:02d}:{seconds:02d}'
+
+
+def completed(core, filename, size, digest):
+    info = file_info(filename, partial=True)
+    if not info or info.st_size > 1048576:
+        raise ValueError('Invalid checkpoint size')
+    with filename.open('rb') as fp:
+        core.safe_partial(filename, fp)
+        raw = fp.read(1048577)
+    # Release the Windows handle before parsing so publication can unlink it.
+    _, prefixes, _ = core.parse_checkpoint(raw, size, digest)
+    return sum(prefixes.values())
+
+
+def needs_download(core, dest, size, digest):
+    info = file_info(dest)
+    if info:
+        if info.st_size != size:
+            raise Notice('同名文件大小不同，已停止。不会覆盖，请另选目录。')
+        print('同名文件大小一致，正在校验本地 SHA-256…', flush=True)
+        start = time.monotonic()
+        if core.digest_file(dest) != digest:
+            raise Notice('同名文件 SHA-256 不符，已停止。不会覆盖，请另选目录。')
+        print(f'已有完整文件，SHA-256 校验通过，用时 {time.monotonic()-start:.2f} 秒。')
+        print('已跳过下载，本次传输文件内容 0 字节。')
+        return False
+    temp = file_info(dest.with_name(dest.name + '.edge-part'), partial=True)
+    checkpoint = dest.with_name(dest.name + '.edge-progress')
+    progress = file_info(checkpoint, partial=True)
+    if temp is None and progress is None:
+        print(f'开始下载，需传输 {amount(size)} 文件内容。')
+    else:
+        if not progress or not temp or temp.st_size != size:
+            raise Notice('断点记录或临时文件缺失、大小异常。保留原文件，请另选目录。')
+        try:
+            done = completed(core, checkpoint, size, digest)
+        except (ValueError, RecursionError):
+            raise Notice('断点异常或文件版本已变化。保留原文件，请另选目录。') from None
+        print(f'断点续传，已记录 {done:,} 字节，剩余 {size-done:,} 字节。')
+        if done == size:
+            print('所有分段已记录，即将校验 SHA-256。')
+            return True
+    print('进度和均速按断点估算，每段每 8 MiB 或完成时更新。重试可能增加流量。')
+    print('按 Ctrl+C 停止。续传时请使用同一链接和文件夹。')
+    return True
+
+
+def width(text):
+    return sum(2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1 for c in text)
+
+
+def progress_line(done, size, initial, elapsed, columns):
+    # Truncate so a range with a few bytes left never shows 100%.
+    pct = f'{(done * 1000 // size) / 10:.1f}%'
+    recorded, total = amount(done), amount(size)
+    if done != size and recorded == total:
+        recorded, total = f'{done:,} B', f'{size:,} B'
+    clock = duration(elapsed)
+    if done == size:
+        state = '校验中'
+    elif initial is None or done <= initial or elapsed <= 0:
+        state = '等待断点更新'
+    else:
+        rate = (done - initial) / elapsed
+        eta = duration(math.ceil((size - done) / rate))
+        state = f'{amount(rate)}/s  约剩 {eta}'
+    for line in (f'{pct}  {recorded} / {total}  {state}  用时 {clock}',
+                 f'{pct}  {recorded}  {state}  {clock}', f'{pct}  {recorded}  {state}',
+                 f'{pct}  {state}  {clock}', f'{pct}  {state}', f'{pct}  {clock}', pct):
+        if width(line) <= columns:
+            return line
+    return ''
+
+
+def monitor(core, stop, filename, size, digest, initial):
+    tty = sys.stdout.isatty()
+    previous = 0
+    start = time.monotonic()
+    while not stop.wait(1 if tty or not previous else 30):
+        try:
+            done = completed(core, filename, size, digest)
+        except (OSError, ValueError, Notice, RecursionError):
+            # The writer can be initializing a record or publishing the file.
+            continue
+        columns = shutil.get_terminal_size().columns - 1 if tty else 80
+        line = progress_line(done, size, initial, time.monotonic() - start, columns)
+        if tty:
+            padding = ' ' * max(0, min(columns, previous) - width(line))
+            print('\r' + line + padding, end='', flush=True)
+        else:
+            print(line, flush=True)
+        previous = width(line)
+    if previous and tty:
+        print()
+
+
+def execute(core, url, proxy, dest, digest, size, *, save=None):
+    stop = threading.Event()
+    checkpoint = dest.with_name(dest.name + '.edge-progress')
+    # Sample before starting any worker. Resumed bytes are never new throughput.
+    try:
+        initial = completed(core, checkpoint, size, digest) if file_info(checkpoint, partial=True) else 0
+    except (OSError, ValueError, Notice, RecursionError):
+        initial = None
+    progress = threading.Thread(target=monitor, args=(core, stop, checkpoint, size, digest, initial),
+                                daemon=True)
+    progress.start()
+    try:
+        if save is not None:
+            return save(dest)
+        return core.fetch(url=url, proxy=proxy, dest=dest, expected=digest)
+    except core.DownloadBusy:
+        raise Notice('无法独占下载任务。请确认同一目录中没有其他窗口正在下载此文件。') from None
+    finally:
+        stop.set()
+        progress.join(1)
+
+
+def show_route(cfg):
+    print('使用本机 Verge 的 Download 组，不切换系统代理或 TUN。')
+    print('若同时启用了其他 VPN，叠加路由可能影响速度。')
+    modes = cfg.get('proxy-groups') or []
+    available = next((g.get('proxies') or [] for g in modes
+                      if isinstance(g, dict) and g.get('name') == 'Download'), [])
+    if 'AutoPool' in (cfg.get('proxy-providers') or {}) or ('Adaptive transfer' in available and 'Parallel' in next((g.get('proxies', []) for g in modes if g.get('name') == 'Adaptive transfer'), [])):
+        print('下载组默认按需启用并行通道，无需手动选择节点。')
+        print('每个文件校验完整性，未完成的分段可重试。')
+    else:
+        print('检测到旧版下载组。建议先在 Verge 刷新订阅。')
+    print('仅下载支持分段的公开文件，不登录、不解压、不运行。')
+
+
+def destination(core, name, size, digest):
+    print('选择本机文件夹后开始下载。同名文件只校验，不覆盖。', flush=True)
+    while True:
+        folder = choose_dir()
+        if not folder:
+            raise _Cancelled
+        try:
+            dest = local_dir(folder) / name
+            return dest if needs_download(core, dest, size, digest) else None
+        except Notice as exc:
+            print(exc)
+        except OSError:
+            print('无法读取目标目录或已有文件，请检查占用和访问权限。')
+        while True:
+            retry = input('输入 R 重选目录，直接回车退出\n> ').strip().lower()
+            if not retry:
+                raise _Cancelled
+            if retry == 'r':
+                break
+
+
+def summary(size, result):
+    received = result['received']
+    print('\n下载完成，SHA-256 校验通过。文件已保存到所选文件夹。')
+    print(f'本次写入 {received:,} 字节，沿用断点 {size-received:,} 字节。')
+    if received:
+        mbps = result['Mbps']
+        rate = received / result['transfer_s'] if result.get('transfer_s') else mbps * 1e6 / 8
+        print(f'平均速度 {amount(rate)}/s' + (f'（{mbps:.2f} Mbps）' if mbps else ''))
+    print(f"含校验用时 {result['finished_s']:.2f} 秒，分段重试 {result['retries']} 次。")
+    print('以上仅统计文件内容，实际网络流量还包括协议开销等。')
+
+
+def main():
+    if sys.argv[1:] not in ([], ['--check']):
+        raise Notice('请直接双击启动。')
+    core = load_core()
+    cfg = read_profile()
+    proxy = 'http://127.0.0.1:' + str(local_port(cfg))
+    if sys.argv[1:]:
+        print('PASS local profile, verified downloader and Verge listener')
+        return
+    show_route(cfg)
+    del cfg
+    try:
+        url, name = ask_link()
+        print('正在读取文件大小和校验信息…', flush=True)
+        with core.prepare(url, proxy, ask_sha256=ask_sha256) as (size, digest, save):
+            print(f'\n文件  {name}\n大小  {amount(size)}（{size:,} 字节）')
+            print(f'SHA-256  {digest}')
+            dest = destination(core, name, size, digest)
+            if dest is not None:
+                result = execute(core, url, proxy, dest, digest, size, save=save)
+                summary(size, result)
+    except _Cancelled:
+        return
+    if os.environ.get('EDGE_PROXY_LAUNCHER') == '1' and sys.stdin.isatty():
+        try:
+            input('\n按回车返回。')
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
+RESUME = '\n如有断点，请保留 .edge-part 和 .edge-progress，用原链接和目录续传。'
+
+
+def failure(exc):
+    # Network and filesystem errors can contain signed URLs or private paths.
+    if isinstance(exc, Notice):
+        return str(exc)
+    if isinstance(exc, requests.exceptions.SSLError):
+        return 'HTTPS 证书校验失败。请检查系统时间和代理证书设置。' + RESUME
+    if isinstance(exc, requests.RequestException):
+        return 'HTTPS 传输失败。请检查本机代理和文件访问权限，稍后重试。' + RESUME
+    if isinstance(exc, FileExistsError):
+        return '本地文件已存在，不会覆盖。请检查同名文件或另选目录。'
+    if isinstance(exc, PermissionError):
+        return '无法读写文件。请检查目录权限及文件占用。' + RESUME
+    if isinstance(exc, OSError):
+        if exc.errno == errno.ENOSPC or str(exc).startswith('Not enough free space'):
+            return '磁盘空间不足。请释放空间或另选目录。' + RESUME
+        if str(exc).startswith(('Server returned HTTP', 'Interrupted range', 'Redirected download')):
+            return '服务器繁忙或分段传输中断，请稍后重试。' + RESUME
+    if isinstance(exc, ValueError):
+        reason = str(exc)
+        if reason.startswith('Hash mismatch'):
+            return 'SHA-256 不符，未提交文件。请核实发布者摘要，换空目录重试。'
+        if reason.startswith(('File changed', 'Expected hash disagrees')):
+            return '文件版本已变化。请核实发布版本，换空目录下载。'
+        if reason.startswith(('Range rejected', 'Unexpected content encoding')):
+            return '服务器未返回正确分段，请确认文件公开且支持分段下载。' + RESUME
+        if 'checkpoint' in reason.lower() or 'temporary path' in reason:
+            return '断点或临时文件异常。请保留原文件，换空目录重试。'
+        return '无法确认文件信息。请检查链接和发布版本，确认无需登录即可下载。'
+    if isinstance(exc, tk.TclError):
+        return '无法打开文件夹选择窗口，请检查本机 Python 的 Tk 组件。'
+    return '操作未完成。请检查本机网络、目录权限、可用空间和管理包。' + RESUME
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit('已停止。' + RESUME)
+    except Exception as exc:
+        sys.exit(failure(exc))

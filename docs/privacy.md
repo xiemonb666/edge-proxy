@@ -32,7 +32,9 @@ Edge Proxy 是自管的加密网关。它不提供匿名网络，也不承诺公
 
 - 订阅的首次 HTTPS 获取、普通浏览器访问、旧版配置、只含 URI 的节点集合均无 ECH 保证。启用 ECH 的完整、轻量及原生配置仍取决于客户端实现。已测试的内核在密钥不匹配时会拒绝连接。
 - ECH 私钥和 ACME 证书私钥分别保存在服务器。证书续期保留 ECH 配置。执行全量轮换后，需要重新导入所有设备的订阅。TCP 入口只在收到本机维护信号时记录成功、ECH 成功和失败的聚合计数。这些数字不涵盖 UDP。
-- AnyTLS 沿用[上游默认的初始填充](https://raw.githubusercontent.com/SagerNet/sing-box/v1.14.12/docs/configuration/inbound/anytls.md)。Hysteria 2 保留 QUIC 和 HTTP/3 网页。项目没有启用会改变 HTTP/3 兼容性的额外包混淆，参见[官方配置说明](https://v2.hysteria.network/docs/advanced/Full-Server-Config/#obfuscation)。
+- 使用 [AnyTLS 的初始填充设置](https://raw.githubusercontent.com/SagerNet/sing-box/v1.14.12/docs/configuration/inbound/anytls.md) 调整起始阶段的长度分布。客户端需要先收到并采用该设置，首次认证和固定握手仍可能有稳定的长度模式。后续大文件没有额外的持续填充。Hysteria 2 保留 QUIC 和 HTTP/3 兼容性。
+- 按需下载组只通过外层检查代表通道。客户端仍可能自行测速、保持空闲会话或追加不同的 DNS 规则。减少健康探测只能减少相应的后台请求，不能隐藏持续通信的时序或目的地址。参见 [TLS 1.3 的流量分析边界](https://www.rfc-editor.org/rfc/rfc8446.html#appendix-E.3)。
+- 网关侧解析在两条首选加密路径失败后可使用 Google DoH。会先删除请求携带的 EDNS Client Subnet。解析服务商仍能看到域名和网关出口，客户端自带 DNS 或直连流量另计。
 - 两种协议都使用已维护的 TLS 库。TLS 的保护范围是设备到网关这一段。访问外部服务时仍应使用 HTTPS。
 
 ## 自检

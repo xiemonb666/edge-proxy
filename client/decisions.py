@@ -103,34 +103,98 @@ def approved(url):
     return h, u.path
 
 
+def _gateway_mac(routes, source, opts, timeout):
+    # Inspect only the OS's existing neighbor cache. No discovery packets,
+    # DNS lookups or storage of other devices' addresses.
+    if not source or timeout <= 0:
+        return b""
+    if os.name == "nt":
+        pattern = rb"(?m)^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([\d.]+)\s+" + re.escape(source)
+    elif sys.platform == "darwin":
+        pattern = rb"(?m)^\s*gateway:\s+([\d.]+)"
+    else:
+        pattern = rb"(?m)^default via ([\d.]+)"
+    match = re.search(pattern + rb"(?=\s|$)", routes)
+    if not match:
+        return b""
+    gateway = match[1]
+    try:
+        if os.name == "nt" or sys.platform == "darwin":
+            args = (
+                [
+                    str(Path(os.environ["SystemRoot"]) / "System32" / "arp.exe"),
+                    "-a",
+                    gateway.decode(),
+                    "-N",
+                    source.decode(),
+                ]
+                if os.name == "nt"
+                else ["arp", "-n", gateway.decode()]
+            )
+            table = subprocess.check_output(
+                args, stderr=subprocess.DEVNULL, timeout=timeout, **opts
+            )
+        else:
+            table = Path("/proc/net/arp").read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        return b""
+    mac = rb"\b(?:[a-f0-9]{1,2}[:-]){5}[a-f0-9]{1,2}\b"
+    for line in table.lower().splitlines():
+        if gateway in line.replace(b"(", b" ").replace(b")", b" ").split():
+            found = re.search(mac, line)
+            if found and found[0] != b"00:00:00:00:00:00":
+                return found[0]
+    return b""
+
+
 def network_key(tag):
     # Never send a packet to identify the network. Hash the OS routing view.
     parts = [tag]
+    source = None
     for family, ip in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as s:
                 s.connect((ip, 443))
-                parts.append(s.getsockname()[0])
+                address = s.getsockname()[0]
+                parts.append(address)
+                if family == socket.AF_INET:
+                    source = address.encode()
         except OSError:
             pass
     if len(parts) == 1:
         # No usable source address. Never revive a decision keyed by the tag alone.
         return None
+    if os.name == "nt" and not os.environ.get("SystemRoot"):
+        return None
     args = (
-        [str(Path(os.environ["SystemRoot"]) / "System32" / "route.exe"), "PRINT", "-4"]
+        [
+            str(Path(os.environ["SystemRoot"]) / "System32" / "route.exe"),
+            "PRINT",
+            "-4" if source else "-6",
+        ]
         if os.name == "nt"
         else (
-            ["route", "-n", "get", "default"]
+            ["route", "-n", "get", "-inet" if source else "-inet6", "default"]
             if sys.platform == "darwin"
-            else ["ip", "-o", "route", "show", "default"]
+            else ["ip", "-o", "-4" if source else "-6", "route", "show", "default"]
         )
     )
     try:
+        # A copied cache must not normally carry over to another computer.
+        parts.append(socket.gethostname())
         opts = dict(creationflags=subprocess.CREATE_NO_WINDOW) if os.name == "nt" else {}
+        deadline = time.monotonic() + 2
         out = subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=2, **opts)
-        parts.append(hashlib.sha256(out).hexdigest())
+        if not out.strip():
+            return None
+        # IPv6 router advertisements may include a changing lifetime.
+        # Keep the route and metric, not its per-second countdown.
+        stable = re.sub(rb"\bexpires\s+\d+(?:\.\d+)?sec\b", b"", out)
+        parts.append(hashlib.sha256(stable).hexdigest())
+        parts.append(_gateway_mac(out, source, opts, deadline - time.monotonic()).decode())
     except (OSError, subprocess.SubprocessError):
-        pass
+        # Never fall back to the same RFC1918 source address across unrelated LANs.
+        return None
     return hashlib.sha256("\0".join(parts).encode()).digest()
 
 
@@ -139,6 +203,13 @@ class Cache:
         path = Path(path)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=1)
+        try:
+            self._initialize(path)
+        except Exception:
+            self.db.close()
+            raise
+
+    def _initialize(self, path):
         if os.name != "nt":
             os.chmod(path, 0o600)
         self.db.executescript("""
@@ -146,30 +217,55 @@ class Cache:
             CREATE TABLE IF NOT EXISTS choices(k BLOB PRIMARY KEY, direct INTEGER, expires INTEGER, errors INTEGER);
         """)
         self.db.execute("INSERT OR IGNORE INTO keyinfo VALUES (1,?)", (secrets.token_bytes(32),))
-        self.salt = self.db.execute("SELECT secret FROM keyinfo WHERE k=1").fetchone()[0]
+        row = self.db.execute("SELECT secret FROM keyinfo WHERE k=1").fetchone()
+        if not row or not isinstance(row[0], bytes) or len(row[0]) != 32:
+            raise sqlite3.DatabaseError("Invalid local calibration cache key")
+        self.salt = row[0]
         self.db.execute("DELETE FROM choices WHERE expires < ?", (int(time.time()) - 7 * 86400,))
         self.db.commit()
 
     def key(self, network, url):
         # Don't reuse approvals from earlier, less restrictive probe policies.
-        return hashlib.blake2s(b"v2\0" + network + b"\0" + url.encode(), key=self.salt).digest()
+        return hashlib.blake2s(b"v3\0" + network + b"\0" + url.encode(), key=self.salt).digest()
 
     def invalidate_direct(self, keys):
         with self.db:
             self.db.executemany("DELETE FROM choices WHERE k=? AND direct=1", ((k,) for k in keys))
 
+    @staticmethod
+    def _valid(row, at):
+        if row and row[0] in (0, 1) and isinstance(row[1], int) and isinstance(row[2], int):
+            direct, expires, errors = row
+            valid_errors = errors == 0 if direct else 1 <= errors <= 5
+            if valid_errors and at < expires <= at + (1800 if direct else 21600):
+                return row
+        return None
+
     def get(self, k, at):
         row = self.db.execute(
             "SELECT direct, expires, errors FROM choices WHERE k=?", (k,)
         ).fetchone()
-        if row and row[0] in (0, 1) and isinstance(row[1], int):
-            if at < row[1] <= at + (1800 if row[0] else 21600):
-                return row
-        return None
+        return self._valid(row, at)
+
+    def get_many(self, keys, at):
+        # One read transaction per supervisor tick, no stale in-memory copy.
+        keys = tuple(keys)
+        if len(keys) < 2:
+            return {k: self.get(k, at) for k in keys}
+        slots = ",".join("?" for _ in keys)
+        rows = self.db.execute(
+            f"SELECT k, direct, expires, errors FROM choices WHERE k IN ({slots})", keys
+        )
+        return {row[0]: self._valid(row[1:], at) for row in rows}
 
     def put(self, k, direct, reason, at):
-        prior = self.db.execute("SELECT errors FROM choices WHERE k=?", (k,)).fetchone()
-        errors = 0 if direct else min((prior or [0])[0] + 1, 5)
+        prior = (
+            None
+            if direct
+            else self.db.execute("SELECT errors FROM choices WHERE k=?", (k,)).fetchone()
+        )
+        previous = prior[0] if prior and isinstance(prior[0], int) and 0 <= prior[0] <= 5 else 0
+        errors = 0 if direct else min(previous + 1, 5)
         if direct:
             ttl = 1800
         elif reason in ("mismatch", "blocked"):
@@ -309,6 +405,10 @@ def probe(port, host, path, ctx):
         c.close()
 
 
+def _significant(a, b):
+    return b - a >= max(25, b * 0.15)
+
+
 def decide(samples):
     if len(samples) != 3:
         return False, "failure"
@@ -324,8 +424,12 @@ def decide(samples):
         ):
             return False, "failure"
     d, p = zip(*[(a[1], b[1]) for a, b in samples])
-    good = all(a < b for a, b in zip(d, p)) and statistics.median(p) - statistics.median(d) >= max(
-        25, statistics.median(p) * 0.15
+    # Medians may come from different rounds. One spike on the gateway
+    # must not qualify two negligible wins for a half-hour DIRECT lease.
+    good = (
+        all(a < b for a, b in zip(d, p))
+        and _significant(statistics.median(d), statistics.median(p))
+        and sum(_significant(a, b) for a, b in zip(d, p)) >= 2
     )
     return (True, "fast") if good else (False, "slow")
 
@@ -352,4 +456,6 @@ def measure(url, direct, proxy, cancel=None):
                 # Three outright wins are required. No further traffic can rescue this sample.
                 return False, "slow"
             pairs.append(pair)
+            if len(pairs) == 2 and not any(_significant(a[1], b[1]) for a, b in pairs):
+                return False, "slow"
     return decide(pairs)

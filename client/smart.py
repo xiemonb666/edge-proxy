@@ -7,6 +7,7 @@ import contextlib
 import copy
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import queue
@@ -28,7 +29,7 @@ from decisions import Cache, approved, measure, network_key
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from mihomo_rules import rulesets
-from profiles import AUTH_RESOURCES, BULK, INTERACTIVE
+from profiles import AUTH_RESOURCES, BULK, INTERACTIVE, make
 
 CHECK_INTERVAL = 10
 PROBE_GAP = 5
@@ -42,9 +43,99 @@ def port():
         return t.getsockname()[1]
 
 
+def _matches(value, template):
+    # YAML booleans, integers and floats must not compare interchangeably.
+    if type(value) is not type(template):
+        return False
+    if isinstance(template, dict):
+        return value.keys() == template.keys() and all(
+            _matches(value[k], v) for k, v in template.items()
+        )
+    if isinstance(template, list):
+        return len(value) == len(template) and all(
+            _matches(v, t) for v, t in zip(value, template)
+        )
+    return value == template
+
+
+def _inline_routes(src, gw):
+    # Rebuild the entire pool and its consumers. Comparing lanes with a
+    # supplied Adaptive node alone would trust hooks copied into both.
+    try:
+        lanes = src["proxy-providers"]["DLPool"]["payload"]
+        if not isinstance(lanes, list) or not 2 <= len(lanes) <= 10:
+            raise ValueError
+        down = lanes[0].get("down")
+        if down is not None and not re.fullmatch(r"(?:[1-9][0-9]{0,2}|1000) Mbps", down):
+            raise ValueError
+        nodes = {n["type"]: n for n in src["proxies"]}
+        hy = nodes["hysteria2"]
+        domain = hy["sni"]
+        addresses = src["hosts"][domain]
+        ip4, ip6 = addresses if isinstance(addresses, list) else (addresses, "")
+        ech = hy.get("ech-opts", {}).get("config", "")
+        passwords = {kind: node["password"] for kind, node in nodes.items()}
+        if not isinstance(ech, str) or not isinstance(ip6, str) or not all(
+            isinstance(x, str) and x for x in (domain, ip4, *passwords.values())
+        ):
+            raise ValueError
+        ipaddress.IPv4Address(ip4)
+        if isinstance(addresses, list):
+            ipaddress.IPv6Address(ip6)
+        settings = dict(
+            label=gw, domain=domain, ipv4=ip4, ipv6=ip6, _ech_public=ech,
+            lanes=len(lanes), lane_mbps=int(down.split()[0]) if down else 0,
+        )
+        expected = make(settings, lite=down is None)
+        payload = [node for p in expected["proxy-providers"].values() for node in p["payload"]]
+        for node in expected["proxies"] + payload:
+            node["password"] = passwords[node["type"]]
+        routes = {k: expected[k] for k in ("proxies", "proxy-groups", "proxy-providers")}
+        if not all(_matches(src[k], v) for k, v in routes.items()):
+            raise ValueError
+        return routes
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("Unexpected proxy pool. Refresh the generated profile.") from None
+
+
+def _check_legacy(nodes, groups):
+    # Older profiles list the individual lanes. Do not treat a missing
+    # provider as permission to load other group sources or dialer hooks.
+    node_keys = {
+        "name", "type", "server", "port", "sni", "password", "udp", "skip-cert-verify",
+        "alpn", "ip-version", "ech-opts", "client-fingerprint", "idle-session-check-interval",
+        "idle-session-timeout", "min-idle-session", "handshake-timeout", "down",
+    }
+    group_keys = {
+        "name", "type", "proxies", "strategy", "tolerance", "url", "expected-status",
+        "interval", "timeout", "max-failed-times", "lazy",
+    }
+    for node in nodes:
+        if node.keys() - node_keys:
+            raise ValueError("Unexpected legacy proxy options")
+        if "ech-opts" in node:
+            ech = node["ech-opts"]
+            if (
+                not isinstance(ech, dict)
+                or ech.keys() != {"enable", "config"}
+                or ech["enable"] is not True
+                or not isinstance(ech["config"], str)
+                or not ech["config"]
+            ):
+                raise ValueError("Unexpected legacy ECH options")
+    if any(
+        group.keys() - group_keys
+        or not isinstance(group.get("proxies"), list)
+        or not group["proxies"]
+        or "DIRECT" in group["proxies"]
+        for group in groups
+    ):
+        raise ValueError("Unexpected legacy proxy group")
+
+
 def plan(src, urls, listen, interface):
     # Construct a new sandbox. In particular, never inherit a TUN, public
-    # listener, provider, upstream proxy script, or a user controller.
+    # listener, arbitrary provider, upstream proxy script, or a user controller.
     allowed = (
         "dns",
         "rules",
@@ -66,28 +157,41 @@ def plan(src, urls, listen, interface):
         # Only use shipped URLs and paths. Never run arbitrary provider
         # definitions, external hooks or headers from the profile.
         trusted = rulesets()
-        if src["rule-providers"] != trusted:
+        if not _matches(src["rule-providers"], trusted):
             raise ValueError("Unexpected rule providers. Refresh the generated profile.")
         cfg["rule-providers"] = trusted
     if (
-        cfg["mode"] != "rule"
+        cfg.get("mode") != "rule"
+        or not isinstance(cfg.get("proxies"), list)
         or not cfg["proxies"]
         or any(
-            x["type"] not in ("anytls", "hysteria2") or x.get("skip-cert-verify")
+            not isinstance(x, dict)
+            or x.get("type") not in ("anytls", "hysteria2")
+            or x.get("skip-cert-verify") is not False
             for x in cfg["proxies"]
         )
     ):
         raise ValueError("Only the generated, verified TLS profiles are supported.")
-    gw = cfg["proxy-groups"][0]["name"]
+    selectors = cfg.get("proxy-groups")
+    if not isinstance(selectors, list) or not selectors or not all(
+        isinstance(group, dict) for group in selectors
+    ):
+        raise ValueError("Missing gateway selector")
+    gw = selectors[0].get("name")
     if (
-        cfg["proxy-groups"][0]["type"] != "select"
-        or "Auto" not in cfg["proxy-groups"][0]["proxies"]
+        selectors[0].get("type") != "select"
+        or not isinstance(selectors[0].get("proxies"), list)
+        or "Auto" not in selectors[0]["proxies"]
+        or not isinstance(gw, str)
         or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,26}", gw)
         or gw.upper() in ("DIRECT", "REJECT", "PASS", "GLOBAL")
-        or any("DIRECT" in group["proxies"] for group in cfg["proxy-groups"])
         or cfg["rules"][-1:] != [f"MATCH,{gw}"]
     ):
         raise ValueError("Missing gateway selector")
+    if "proxy-providers" in src:
+        cfg.update(_inline_routes(src, gw))
+    else:
+        _check_legacy(cfg["proxies"], selectors)
     if interface:
         cfg["interface-name"] = interface
     direct, via, controller = port(), port(), port()
@@ -347,8 +451,13 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
         raise ValueError("Expected exactly one check object per selector")
     active = {h: False for h in groups}
     # Never share positive decisions between different gateway endpoints or NICs.
-    endpoints = [(n["server"], n["port"], n.get("sni")) for n in cfg.get("proxies", [])]
-    scope = json.dumps([label, cfg.get("interface-name"), endpoints])
+    endpoints = [
+        (n.get("type"), n["server"], n["port"], n.get("sni")) for n in cfg.get("proxies", [])
+    ]
+    scope = json.dumps(
+        [label, cfg.get("interface-name"), cfg.get("ipv6"), endpoints, cfg.get("hosts", {})],
+        sort_keys=True,
+    )
 
     def choose(h, use_direct):
         if active[h] != use_direct:
@@ -433,8 +542,12 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
                     pending = None
 
                 missing = False
+                hits = cache.get_many(current.values(), now) if len(current) > 1 else None
                 for h, key in current.items():
-                    hit = cache.get(key, now)
+                    hit = cache.get(key, now) if hits is None else hits.get(key)
+                    if hits is not None and hit and hit[0] and not active[h]:
+                        # A prior controller update may have stalled since the batch read.
+                        hit = cache.get(key, int(time.time()))
                     # Expiry applies even during a slow recheck. A dial failure can
                     # still veto that job after the selector has already reverted.
                     choose(h, bool(hit and hit[0]))
@@ -456,11 +569,16 @@ def supervise(proc, cfg, groups, gw, ports, urls, failures, cache, label, once, 
                 if once and not pending and not missing:
                     return
                 time.sleep(0.2 if pending else 1)
-        except (SelectorError, sqlite3.DatabaseError):
-            if once:
-                raise
+        except (SelectorError, sqlite3.DatabaseError) as exc:
             if pending:
                 pending[1].set()
+            if isinstance(exc, SelectorError):
+                # A failed rollback may precede the negative cache write.
+                # Don't immediately restore that DIRECT choice on restart.
+                with contextlib.suppress(sqlite3.DatabaseError):
+                    cache.invalidate_direct(current.values())
+            if once:
+                raise
             _hold_gateway(proc, active, choose)
         finally:
             if pending:
@@ -502,15 +620,26 @@ def main():
     )
     failures = queue.Queue(maxsize=64)
     activity = queue.Queue(maxsize=64) if a.active_only else None
-    cache = Cache(a.cache)
     try:
-        with engine(a.core, a.geo, cfg, failures, groups, a.cache.parent, activity) as proc:
+        cache = Cache(a.cache)
+    except (OSError, sqlite3.DatabaseError):
+        if a.once:
+            raise
+        print("Calibration cache unavailable. Keeping the original rules.", file=sys.stderr)
+        cache = None
+    try:
+        cache_dir = a.cache.parent if cache is not None else None
+        with engine(a.core, a.geo, cfg, failures, groups, cache_dir, activity) as proc:
             print("Local mixed proxy 127.0.0.1", a.listen, "system routes unchanged", flush=True)
+            if cache is None:
+                proc.wait()
+                raise RuntimeError("Core exited")
             supervise(
                 proc, cfg, groups, gw, ports, a.site, failures, cache, a.network, a.once, activity
             )
     finally:
-        cache.close()
+        if cache is not None:
+            cache.close()
 
 
 if __name__ == "__main__":

@@ -88,6 +88,23 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(cert.status(CFG, live=False)["tcp_tls"], "skipped")
         self.raw.connect.assert_not_called()
 
+    def test_missing_source_does_not_hide_deployed_status(self):
+        self.source.side_effect = FileNotFoundError()
+        result = cert.status(CFG)
+        self.assertFalse(result["synchronized"])
+        self.assertEqual(result["tcp_tls"], "match")
+        self.assertIn("2099", result["expires"])
+
+    def test_renew_never_reports_success_for_missing_source(self):
+        cfg = dict(CFG, cert_chain="/etc/letsencrypt/live/unit.example.org/fullchain.pem")
+        self.source.side_effect = FileNotFoundError()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "source missing"):
+            cert.renew(cfg)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.run.call_args.args[0][:4], ["certbot", "renew", "--cert-name", cfg["domain"]])
+        self.raw.connect.assert_not_called()
+
     def test_reload_converges(self):
         self.raw.connect.side_effect = [ConnectionRefusedError(), None, None]
         self.peer.getpeercert.side_effect = [b"previous", b"leaf"]

@@ -1,0 +1,384 @@
+"""Display a Clash Mi / Mihomo subscription QR locally. No HTTP listener or file export."""
+import base64
+import ctypes
+import hashlib
+from math import ceil
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import subprocess
+import sys
+from threading import Thread
+import time
+import tkinter as tk
+from tkinter import ttk
+
+import cv2
+
+BASE = Path(__file__).resolve().parent
+HOSTS = BASE / 'known_hosts'
+PIN = '@@HOSTS@@'
+DOMAIN = '@@DOMAIN@@'
+KEY = BASE.parent / 'keys' / 'edge.pem'
+SSH = Path(os.environ['SystemRoot']) / 'System32' / 'OpenSSH' / 'ssh.exe'
+PRIMARY = '主订阅（与电脑共用）'
+LIGHT = '轻量 · 标准 DNS'
+FULL = '完整 · 标准 DNS'
+OPTIONS = {LIGHT: 'lite', FULL: 'clash', '轻量 · 隐私 DNS': 'private-lite', '完整 · 隐私 DNS': 'private'}
+ALIAS = re.compile('[a-z0-9][a-z0-9_-]{0,23}')
+LIFE = 90
+
+
+class DisplayError(ValueError):
+    """Only fixed, safe messages may be shown in the window."""
+
+
+def ssh_read(operation):
+    if not (SSH.is_file() and KEY.is_file() and HOSTS.is_file()):
+        raise DisplayError('请检查 OpenSSH、keys/edge.pem 和随包主机公钥。')
+    if hashlib.sha256(HOSTS.read_bytes().replace(b'\r\n', b'\n')).hexdigest() != PIN:
+        raise DisplayError('主机公钥文件已改变，请先核对服务器身份。')
+    command = [str(SSH), '-T', '-F', 'NUL', '-i', '../keys/edge.pem']
+    for opt in ('BatchMode=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none',
+                'UserKnownHostsFile=./known_hosts', 'GlobalKnownHostsFile=NUL',
+                'StrictHostKeyChecking=yes', 'HostKeyAlgorithms=ssh-ed25519',
+                'UpdateHostKeys=no', 'ConnectTimeout=12', 'ForwardAgent=no',
+                'ClearAllForwardings=yes'):
+        command += ['-o', opt]
+    command += ['@@TARGET@@', 'sudo -n /usr/local/sbin/proxyctl ' + operation]
+    result = subprocess.run(command, cwd=BASE, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=22, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError
+    return result.stdout.decode('ascii').strip()
+
+
+def valid_name(name):
+    return bool(ALIAS.fullmatch(name)) and name not in ('owner', 'user')
+
+
+def devices():
+    rows = ssh_read('device list').splitlines()
+    if (not rows or rows[0] != f'Owner + {len(rows)-1} other device(s). Shared quota.'
+            or len(set(rows[1:])) != len(rows) - 1
+            or not all(valid_name(n) for n in rows[1:])):
+        raise DisplayError('设备列表格式异常，已停止读取。')
+    return [PRIMARY] + rows[1:]
+
+
+def subscription(label, fmt):
+    if fmt not in OPTIONS.values():
+        raise DisplayError('请选择有效的订阅版本。')
+    if label == PRIMARY:
+        op = 'link '
+    elif valid_name(label):
+        op = 'device link ' + label + ' '
+    else:
+        raise DisplayError('请选择有效的设备。')
+    value = ssh_read(op + fmt)
+    if not re.fullmatch('https://' + re.escape(DOMAIN) + r'/[a-zA-Z0-9_-]{43}\?format=' + fmt, value):
+        raise DisplayError('订阅地址未通过校验，已停止显示。')
+    return value
+
+
+def encode(text, size):
+    for level in ('M', 'Q', 'L'):
+        try:
+            params = cv2.QRCodeEncoder_Params()
+            params.correction_level = getattr(cv2, 'QRCodeEncoder_CORRECT_LEVEL_' + level)
+            matrix = cv2.QRCodeEncoder_create(params).encode(text)
+            matrix = cv2.copyMakeBorder(matrix, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+            scale = size // len(matrix)
+            if scale < 4:
+                continue
+            matrix = cv2.resize(matrix, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+            # Never crop the quiet zone or accept an unreadable or different link.
+            if cv2.QRCodeDetector().detectAndDecode(matrix)[0] != text:
+                continue
+            ok, png = cv2.imencode('.png', matrix)
+            if ok:
+                return base64.b64encode(png.tobytes())
+        except cv2.error:
+            continue
+    raise DisplayError('二维码未通过本机回读校验，请重试。')
+
+
+BG, INK, MUTED, GREEN = '#f2f6f8', '#152e42', '#435d71', '#0b6259'
+PROMPT = ('用 Clash Mi 扫码添加远程配置\n\n'
+          '显示前请结束屏幕共享\n'
+          '二维码含订阅密钥，请勿截图或转发\n'
+          f'{LIFE} 秒后或切换窗口时自动隐藏')
+
+
+class Mobile:
+    def __init__(self, root):
+        self.root = root
+        self.phase = 'loading'
+        self.picture = None
+        self.timer = None
+        self.until = 0
+        root.withdraw()
+        root.title('Edge Proxy · 手机订阅')
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        scale = min(1.8, max(1, root.winfo_fpixels('1i') / 96), sw / 540, sh / 700)
+
+        def px(n):
+            return round(n * scale)
+
+        def font(size, bold=False):
+            return ('Microsoft YaHei UI', -px(size), 'bold' if bold else 'normal')
+
+        def label(parent, text, size=14, color=MUTED, bold=False):
+            return tk.Label(parent, text=text, bg=BG, fg=color, anchor='w',
+                            font=font(size, bold), padx=0, pady=0, bd=0)
+
+        def pick(column, title, choices):
+            label(fields, title, 13, INK, True).grid(row=0, column=column, sticky='w')
+            menu = ttk.Combobox(fields, values=choices, width=1, state='disabled',
+                                exportselection=0, font=font(13))
+            menu.current(0)
+            menu.grid(row=1, column=column, sticky='ew', pady=(px(4), 0), ipady=px(4))
+            menu.bind('<<ComboboxSelected>>', self.select)
+            return menu
+
+        body = tk.Frame(root, bg=BG)
+        body.pack(fill='both', expand=True, padx=px(22), pady=px(15))
+        heading = tk.Frame(body, bg=BG)
+        heading.pack(fill='x')
+        label(heading, 'Clash Mi · 手机导入', 22, INK, True).pack(side='left')
+        label(heading, 'Esc 关闭', 13).pack(side='right')
+        label(body, '已有同一订阅时，在 Clash Mi 更新原有远程配置，无需重扫。').pack(
+            fill='x', pady=(px(4), px(13)))
+        fields = tk.Frame(body, bg=BG)
+        fields.pack(fill='x')
+        fields.columnconfigure(0, weight=1)
+        fields.columnconfigure(1, minsize=px(14))
+        fields.columnconfigure(2, minsize=px(174))
+        root.option_add('*TCombobox*Listbox.font', font(13))
+        self.name = pick(0, '设备身份', [PRIMARY])
+        self.kind = pick(2, '配置版本', list(OPTIONS))
+        self.detail = label(body, '', 13)
+        self.detail.pack(fill='x', pady=(px(6), px(10)))
+        self.describe()
+        box = tk.Frame(body, bg='white', height=1)
+        box.pack(fill='x')
+        self.media = tk.Label(box, text=PROMPT, bg='white', fg=MUTED,
+                              font=font(15), bd=0, padx=0, pady=0)
+        self.media.place(x=0, y=0, relwidth=1, relheight=1)
+        self.status = label(body, '', 14, GREEN)
+        self.status.pack(fill='x', pady=px(8))
+        self.btn = tk.Button(body, bg=GREEN, activebackground='#094c48',
+                             activeforeground='white', disabledforeground='#dcf0eb',
+                             fg='white', relief='flat',
+                             bd=0, font=font(15, True), pady=px(8), state='disabled',
+                             command=self.action)
+        self.btn.pack(fill='x')
+        label(body, '要沿用订阅规则和 DNS，请核对规则模式和“内置-不覆写”。', 13).pack(
+            fill='x', pady=(px(10), px(2)))
+        label(body, '@@ADDRESS_HINT@@', 13).pack(fill='x')
+        label(body, '隐藏二维码不会撤销订阅。可在管理面板添加或撤销独立设备。', 13).pack(
+            fill='x', pady=(px(2), 0))
+
+        # Let Tk measure the actual fonts and controls before sizing the square.
+        root.update_idletasks()
+        width = px(514)
+        self.size = min(px(322), max(212, sh - root.winfo_reqheight() - 88))
+        box.configure(height=self.size)
+        root.update_idletasks()
+        height = root.winfo_reqheight()
+        root.geometry(f'{width}x{height}+{(sw-width)//2}+{max(0, (sh-height)//2-16)}')
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        root.bind('<Escape>', lambda event: self.close())
+        root.bind('<Unmap>', self.unmap)
+        root.bind('<FocusOut>', lambda event: root.after_idle(self.check_focus))
+
+    def describe(self):
+        fmt = OPTIONS[self.kind.get()]
+        lanes = '2 条通道' if fmt.endswith('lite') else '通道数随服务器配置'
+        dns = '经网关解析' if fmt.startswith('private') else '优先在境内解析'
+        self.detail.config(text=f'按需下载，{lanes}  ·  未分类域名{dns}。')
+
+    def select(self, event):
+        if self.phase in ('ready', 'visible'):
+            self.describe()
+            self.ready()
+
+    def controls(self, enabled):
+        for menu in (self.name, self.kind):
+            menu.config(state='readonly' if enabled else 'disabled')
+
+    def action(self):
+        if self.phase == 'failed':
+            self.load()
+        elif self.phase == 'ready':
+            self.fetch()
+        else:
+            self.hide()
+
+    def ready(self, message=''):
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        self.phase = 'ready'
+        self.until = 0
+        self.media.config(image='', text=PROMPT)
+        self.picture = None
+        self.controls(True)
+        self.btn.config(text='显示二维码', state='normal')
+        if not message:
+            message = ('主订阅与电脑共用。建议为手机添加独立设备。'
+                       if self.name.get() == PRIMARY else '请确认设备和版本，再显示二维码。')
+        self.status.config(text=message, fg=GREEN)
+
+    def hide(self, message='二维码已隐藏。'):
+        if self.phase == 'fetching':
+            # Discard late results even if focus returns before SSH completes.
+            self.phase = 'cancelled'
+            self.btn.config(text='已取消显示', state='disabled')
+            self.status.config(text='已取消显示，正在结束本次读取。')
+        elif self.phase == 'visible':
+            self.ready(message)
+
+    def unmap(self, event):
+        if event.widget == self.root:
+            self.hide()
+
+    def close(self):
+        self.hide()
+        self.root.destroy()
+
+    def check_focus(self):
+        if self.phase in ('fetching', 'visible') and (
+                not self.root.winfo_viewable() or not self.root.tk.call('focus', '-displayof', self.root)):
+            self.hide('窗口失去焦点，二维码已隐藏。')
+
+    def run(self, read):
+        events = Queue()
+
+        def worker():
+            try:
+                result = read()
+            except DisplayError as exc:
+                # Do not keep exception frames, which may hold a subscription URL.
+                result = DisplayError(str(exc))
+            except Exception:
+                result = DisplayError('读取失败。请检查网络、设备、SSH 密钥和主机身份。')
+            events.put(result)
+
+        def poll():
+            try:
+                result = events.get_nowait()
+            except Empty:
+                self.root.after(80, poll)
+                return
+            self.receive(result)
+
+        self.controls(False)
+        Thread(target=worker, daemon=True).start()
+        self.root.after(80, poll)
+
+    def load(self):
+        self.phase = 'loading'
+        self.btn.config(text='正在读取设备', state='disabled')
+        self.status.config(text='正在通过 SSH 读取设备列表。', fg=GREEN)
+        self.run(devices)
+
+    def fetch(self):
+        if self.phase != 'ready':
+            return
+        label, fmt, size = self.name.get(), OPTIONS[self.kind.get()], self.size
+        self.phase = 'fetching'
+        self.status.config(text='正在读取订阅并校验二维码，切换窗口将取消显示。', fg=GREEN)
+        self.btn.config(text='取消显示')
+        self.run(lambda: encode(subscription(label, fmt), size))
+
+    def receive(self, result):
+        self.check_focus()
+        if self.phase == 'cancelled':
+            self.ready('已取消显示。')
+        elif isinstance(result, DisplayError):
+            self.phase = 'failed'
+            self.status.config(text=str(result), fg='#a03528')
+            self.btn.config(text='重新读取设备', state='normal')
+        elif self.phase == 'loading':
+            previous = self.name.get()
+            self.name.config(values=result)
+            self.name.current(result.index(previous) if previous in result else 0)
+            self.ready('原设备已不在列表中，请重新确认设备身份。' if previous not in result else '')
+        elif self.phase == 'fetching':
+            self.picture = tk.PhotoImage(master=self.root, data=result, format='png')
+            self.media.configure(image=self.picture, text='')
+            self.phase = 'visible'
+            self.controls(True)
+            self.btn.config(text='立即隐藏')
+            self.until = time.monotonic() + LIFE
+            self.countdown()
+
+    def countdown(self):
+        self.timer = None
+        if self.phase != 'visible':
+            return
+        left = ceil(self.until - time.monotonic())
+        if left <= 0:
+            self.hide('已到显示时限，二维码已隐藏。')
+            return
+        self.status.config(text=f'请用 Clash Mi 扫码。{left} 秒后或切换窗口时自动隐藏。')
+        self.timer = self.root.after(250, self.countdown)
+
+
+def start():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    root = tk.Tk()
+    failed = False
+
+    def on_error(*args):
+        nonlocal failed
+        failed = True
+        root.destroy()
+
+    root.report_callback_exception = on_error
+    app = Mobile(root)
+    root.deiconify()
+    app.load()
+    root.mainloop()
+    if failed:
+        raise RuntimeError
+
+
+def check():
+    # Check all real formats entirely in memory without displaying a credential.
+    if devices()[0] != PRIMARY:
+        raise RuntimeError
+    root = tk.Tk()
+    root.withdraw()
+    sample = encode('https://example.invalid/test?format=lite', 314)
+    image = tk.PhotoImage(master=root, data=sample, format='png')
+    if image.width() != image.height() or not 160 <= image.height() <= 314:
+        raise RuntimeError
+    root.destroy()
+    for fmt in OPTIONS.values():
+        png = encode(subscription(PRIMARY, fmt), 314)
+        if not base64.b64decode(png).startswith(b'\x89PNG'):
+            raise RuntimeError
+    print('PASS pinned SSH, mobile and full formats, four in-memory QR round trips')
+
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1:] == ['--check']:
+            check()
+        elif not sys.argv[1:]:
+            start()
+        else:
+            raise RuntimeError
+    except DisplayError as exc:
+        sys.exit(str(exc))
+    except Exception:
+        sys.exit('无法显示二维码。请检查本机 Python 环境、SSH 主机公钥和登录状态。')

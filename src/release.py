@@ -48,14 +48,26 @@ FILES = (
 )
 
 
+def source_files(source=SOURCE):
+    files = {}
+    for name in FILES:
+        path = source
+        for part in Path(name).parts:
+            path = path / part
+            if path.is_symlink():
+                raise RuntimeError("Unsafe release input: " + name)
+        if not path.is_file():
+            raise RuntimeError("Missing release input: " + name)
+        files[name] = path
+    return files
+
+
 def archive(source=SOURCE):
+    files = source_files(source)
     buf = io.BytesIO()
     with gzip.GzipFile(filename="", fileobj=buf, mode="wb", mtime=0, compresslevel=9) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-            for name in sorted(FILES):
-                path = source / name
-                if path.is_symlink() or not path.is_file():
-                    raise RuntimeError("Missing or unsafe release input: " + name)
+            for name, path in sorted(files.items()):
                 b = path.read_bytes().replace(b"\r\n", b"\n")
                 entry = tarfile.TarInfo(name)
                 entry.size = len(b)

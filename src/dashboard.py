@@ -9,14 +9,10 @@ import re
 import select
 import subprocess as sp
 import sys
-import termios
 import time
-import tty
 
-from rich import box
 from rich.console import Console, Group
-from rich.panel import Panel
-from rich.table import Table
+from rich.segment import Segment
 from rich.text import Text
 
 from telemetry import Sample, UNITS
@@ -27,6 +23,21 @@ WARM = "bold yellow"
 BAD = "bold red"
 MUTED = "dim"
 CLI = "/usr/local/sbin/proxyctl"
+METERS = {"client": "客户端", "wire": "公网口"}
+SOURCES = {
+    "sessions": "连接",
+    "usage": "计量",
+    "nic": "网卡",
+    "cpu": "CPU",
+    "system": "系统",
+    "units": "服务",
+    "service_memory": "服务内存",
+    "certificate": "证书",
+    "roster": "身份列表",
+    "queue": "队列",
+    "ena": "ENA",
+    "distribution": "分发",
+}
 
 
 def line(*parts):
@@ -41,6 +52,27 @@ def line(*parts):
     return t
 
 
+def heading(title, w, hint=""):
+    label = line((title, "bold"))
+    tail = line((" " + hint, MUTED)) if hint else line()
+    size = w - label.cell_len - tail.cell_len - 1
+    if size < 1:
+        return line(label, " ", tail)
+    return line(label, (" " + "─" * size, MUTED), tail)
+
+
+def sections(h, *groups):
+    """Separate sections when there is room, keeping every data row first."""
+    extra = h - sum(map(len, groups))
+    rows = []
+    for group in groups:
+        if rows and extra > 0:
+            rows.append(line())
+            extra -= 1
+        rows.extend(group)
+    return rows
+
+
 def amount(n):
     if n is None:
         return "—"
@@ -53,403 +85,442 @@ def amount(n):
 def rate(n):
     if n is None:
         return "采样中"
+    if n >= 125_000_000:
+        return f"{n * 8 / 1e9:.2f} Gbps"
     return f"{n * 8 / 1e6:.2f} Mbps" if n >= 125000 else f"{n * 8 / 1000:.1f} Kbps"
 
 
-def gauge(title, n, total, width, detail=True):
-    frac = n / total
-    color = BAD if frac >= 0.95 else WARM if frac >= 0.8 else BRIGHT
-    percent = f"{100 * frac:5.1f}%"
-    counts = f"{n / 1e9:.3f} / {total / 1e9:.0f} GB"
-    remaining = f"  剩 {max(0, total - n) / 1e9:.2f} GB" if detail and width >= 76 else ""
-    bare = line(title, "  ", (percent, color), "  ", counts, remaining)
-    size = min(42, max(0, width - bare.cell_len - 8))
-    if size < 4:
-        return bare
-    fill = min(size, round(frac * size))
-    return line(
-        title,
-        "  ",
-        ("━" * fill, color),
-        ("─" * (size - fill), "bright_black"),
-        "  ",
-        (percent, color),
-        "  ",
-        counts,
-        remaining,
-    )
+def traffic(n):
+    # Decimal units follow the billing counters. Never round a positive balance
+    # down to zero or round a near-limit value up to the full quota.
+    if not n:
+        return "0 GB"
+    for scale, suffix in ((10**9, "GB"), (10**6, "MB"), (1000, "kB"), (1, "B")):
+        if n >= scale:
+            whole, rest = divmod(n, scale)
+            tail = f"{rest * 1000 // scale:03d}".rstrip("0")
+            return str(whole) + ("." + tail if tail else "") + " " + suffix
+
+
+def gauge(title, n, total, width):
+    color = BAD if n >= total else WARM if 10 * n >= 9 * total else BRIGHT
+    # Keep the full bar and 100% reserved for actual exhaustion.
+    tenths = 1000 if n >= total else min(999, (1000 * n + total // 2) // total)
+    used = f"{tenths / 10:5.1f}%"
+    left = traffic(max(0, total - n))
+    limit = traffic(total)
+    prefix = line(title, "  ", ("剩余 " + left.ljust(12), color))
+    suffix = line("  限额 ", limit.ljust(10), "  已用 ", traffic(n).rjust(12))
+    size = min(38, width - prefix.cell_len - suffix.cell_len - 10)
+    if size >= 4:
+        fill = min(size, n * size // total)
+        return line(
+            prefix,
+            suffix,
+            "  ",
+            ("━" * fill, color),
+            ("─" * (size - fill), MUTED),
+            "  ",
+            (used, color),
+        )
+    if size >= 0:
+        return line(prefix, suffix, "    ", (used, color))
+    row = line(title, "  ", ("剩余 " + left, color), "  限额 ", limit)
+    if row.cell_len + 9 <= width:
+        return line(row, "   ", (used, color))
+    if row.cell_len <= width:
+        return row
+    if left.endswith(" GB") and limit.endswith(" GB"):
+        left = left[:-3]
+    if width < 28:
+        title = title[:2]
+        limit = limit.replace(" ", "")
+    return line(title, (" 剩" + left.replace(" ", ""), color), "/限", limit)
 
 
 def spark(points, size):
     values = list(points)[-size:]
-    maximum = max(values + [1])
-    return "".join("▁▂▃▄▅▆▇█"[min(7, round(7 * v / maximum))] for v in values)
+    maximum = max([v for v in values if v is not None] + [1])
+    return "".join(" " if v is None else "▁▂▃▄▅▆▇█"[round(7 * v / maximum)] for v in values)
 
 
-def boxgroup(label, body, color="bright_black"):
-    return Panel(
-        Group(*body),
-        box=box.ROUNDED,
-        border_style=color,
-        title=Text(label, style="bold"),
-        title_align="left",
-        padding=(0, 1),
-    )
+def unit_line(s, w):
+    units = s.get("units") or {}
+    problems = [name for name in UNITS if units.get(name) != "active"]
+    if not units:
+        return line(("服务状态未知", WARM), "  C 检查")
+    if problems:
+        details = [f"{name}/{units.get(name, '?')}" for name in problems]
+        return line(("服务异常  ", BAD), "  ".join(details))
+    label = line(("服务全部运行", MINT))
+    names = "  ".join(UNITS)
+    return line(label, "  ", names) if label.cell_len + len(names) + 2 <= w else label
 
 
-def unit_line(snap):
-    service = snap.get("units") or {}
-    row = []
+def badge(s):
+    units = s.get("units") or {}
+    m = s.get("usage")
+    cert = s.get("certificate")
+    if not m:
+        return "计量不可用", BAD
+    for k, name in METERS.items():
+        if m[k] >= m["caps"][k]:
+            return name + "额度已用尽", BAD
+    if not units:
+        return "服务状态未知", WARM
     for name in UNITS:
-        state = service.get(name, "?")
-        row.extend(
-            [
-                ("● ", MINT if state == "active" else BAD),
-                name + ("  " if state == "active" else "/" + state + " "),
-            ]
-        )
-    return line(*row)
-
-
-def badge(snap):
-    units = snap.get("units") or {}
-    usage = snap.get("usage")
-    cert = snap.get("certificate")
-    if any(units.get(u) != "active" for u in UNITS[:3]) or not usage:
-        return "服务异常", BAD
-    if any(usage[k] >= usage["caps"][k] for k in ("wire", "client")):
-        return "额度已用尽", BAD
-    if cert and cert.get("tcp_tls") in ("invalid", "mismatch"):
+        if name != "vnstat" and units.get(name) != "active":
+            return name + " 异常", BAD
+    if not cert:
+        return "证书未知", WARM
+    if cert.get("tcp_tls") in ("invalid", "mismatch"):
         return "TCP 证书异常", BAD
-    if cert and cert["days"] <= 7:
+    if cert["days"] < 0:
+        return "证书已过期", BAD
+    if cert["days"] <= 7:
         return "证书即将过期", BAD
-    if (
-        snap["unavailable"]
-        or not cert
-        or not cert["synchronized"]
-        or cert.get("tcp_tls") != "match"
-        or cert["days"] <= 21
-        or not cert["renewal"]
-    ):
-        return "请检查", WARM
-    if any(usage[k] >= 0.9 * usage["caps"][k] for k in ("wire", "client")):
-        return "额度不足 10%", WARM
+    for k, name in METERS.items():
+        if 10 * m[k] >= 9 * m["caps"][k]:
+            return name + "余量≤10%", WARM
+    if cert.get("tcp_tls") != "match":
+        return "TCP 待检查", WARM
+    if not cert["synchronized"]:
+        return "证书未同步", WARM
+    if cert["days"] <= 21 or not cert["renewal"]:
+        return "检查续期", WARM
+    if units.get("vnstat") != "active":
+        return "vnstat 异常", WARM
+    if s["unavailable"]:
+        return "部分采样缺失", WARM
     return "运行正常", MINT
 
 
-def top(cfg, snap, page, width):
+def top(cfg, snap, page, w):
     moment = dt.datetime.fromtimestamp(snap["sampled_at"], dt.timezone.utc)
-    when = moment.strftime("%m-%d %H:%M:%S UTC" if width >= 76 else "%H:%M:%S UTC")
-    status = badge(snap)
-    title = line(
-        (" EDGE PROXY ", BRIGHT),
-        ("· " + cfg["label"] + "   ", "bold"),
-        ("● " + status[0], status[1]),
-    )
-    title.append(" " * max(1, width - title.cell_len - len(when) - 2) + when, style="dim")
+    when = moment.strftime("%m-%d %H:%M:%S UTC" if w >= 64 else "%H:%M:%S UTC")
+    status = line(badge(snap))
+    name = line(("EDGE PROXY  ", BRIGHT), (cfg["label"], "bold"), "    ")
+    if name.cell_len + status.cell_len + len(when) + 2 > w:
+        name = line((cfg["label"], BRIGHT), "  ")
+    if name.cell_len + status.cell_len + len(when) + 2 > w:
+        name = line()
+    title = line(name, status)
+    gap = w - title.cell_len - len(when)
+    if gap > 0:
+        title.append(" " * gap + when)
     tabs = []
-    for i, name in enumerate(["总览", "设备", "网络", "维护"], 1):
-        tabs.extend(
-            [
-                (
-                    " " + str(i) + " " + name + " ",
-                    "bold black on bright_cyan" if page == i else "bold",
-                ),
-                " ",
-            ]
-        )
+    for i, label in enumerate(["总览", "设备", "网络", "维护"], 1):
+        item = str(i) + (" " if w >= 32 else "") + label
+        if w < 28:
+            tabs.append((">" + item, "bold reverse") if page == i else item)
+            if i != 4:
+                tabs.append(" ")
+            continue
+        active = ("[" + item + "]", "bold reverse") if page == i else (" " + item + " ", "bold")
+        tabs.append(active)
+        if i < 4 and w >= 38:
+            tabs.append("    " if w >= 44 else "  ")
     return [title, line(*tabs)]
 
 
-def machine(s):
+def machine(s, w):
     sysinfo = s.get("system") or {}
     if not sysinfo:
         return line(("系统采样不可用", WARM))
     cpu = "—" if s.get("cpu_percent") is None else f"{s['cpu_percent']:.1f}%"
-    return line(
-        "CPU ",
-        (cpu, BRIGHT),
-        " / ",
-        sysinfo["cores"],
-        " 核    内存 ",
-        (amount(sysinfo["used"]), BRIGHT),
-        " / ",
-        amount(sysinfo["memory"]),
-        "    负载 ",
-        sysinfo["load1"],
+    resources = line("CPU ", (cpu, BRIGHT), "  内存 ", (amount(sysinfo["used"]), BRIGHT))
+    if w >= 48:
+        resources.append(" / " + amount(sysinfo["memory"]))
+    if w >= 64:
+        resources.append(f"   {sysinfo['cores']} 核   负载 {sysinfo['load1']}")
+    return resources
+
+
+def session_line(s, w):
+    a = s.get("sessions")
+    roster = s.get("roster")
+    if not a:
+        return line(("应用连接统计不可用", WARM))
+    count = a["hysteria2"] + a["anytls"]
+    total = str(len(roster)) if roster else "?"
+    row = line("在线身份 ", (len(a["accounts"]), BRIGHT), "/", total, "  连接 ", (count, BRIGHT))
+    if w >= 48:
+        row.append(f"  HY2 {a['hysteria2']}  AnyTLS {a['anytls']}")
+    if a["unknown"] and w >= 56:
+        row.append(f"  未归属 {a['unknown']}", style=WARM)
+    return row
+
+
+def cert_line(cert, w):
+    if not cert:
+        return line(("证书状态未知", WARM), "  4 维护")
+    days = cert["days"]
+    text = "已过期" if days < 0 else "不足 1 天" if days == 0 else f"剩 {days} 天"
+    row = line("TLS ", (text, BAD if days <= 7 else WARM if days <= 21 else MINT))
+    if w >= 60:
+        row.append("  有效至 " + cert["expires"][:10])
+    if w >= 76:
+        row.append("  " + cert["managed_by"])
+    row.append(
+        "  续期已启用" if cert["renewal"] else "  检查续期", style="" if cert["renewal"] else WARM
     )
+    return row
 
 
 def summary(cfg, s, hist, w, h):
-    a = s["sessions"]
-    m = s["usage"]
-    cert = s["certificate"]
-    rates = s["rates_Bps"]
-    body = []
+    m = s.get("usage")
+    r = s["rates_Bps"]
+    quota = []
     if m:
-        phase = " · 调试" if m["phase"] == "trial" else ""
-        a1 = gauge("客户端", m["client"], m["caps"]["client"], w)
-        a2 = gauge("公网口", m["wire"], m["caps"]["wire"], w)
-        body.append(
-            boxgroup(
-                "流量  /  " + m["month"] + " UTC" + phase,
-                [
-                    a1,
-                    a2,
-                    line(
-                        ("客户端  ", MUTED),
-                        "↑ ",
-                        f"{m['up'] / 1e9:.3f} GB",
-                        "    ↓ ",
-                        f"{m['down'] / 1e9:.3f} GB",
-                        ("    每月 1 日重置", MUTED),
-                    ),
-                ],
-            )
-        )
+        title = "月度流量" + (" · 调试" if m["phase"] == "trial" else "")
+        hint = m["month"] + " UTC" + ("  每月 1 日重置" if w >= 44 else "")
+        if h >= 8:
+            quota.append(heading(title, w, hint))
+        for k, name in METERS.items():
+            quota.append(gauge(name, m[k], m["caps"][k], w))
+        if h >= 10:
+            label = "客户端累计  上传 " if w >= 46 else "累计上传 "
+            quota.append(line(label, traffic(m["up"]), "  下载 ", traffic(m["down"])))
     else:
-        body.append(boxgroup("流量", [line(("计量不可用，按 C 运行检查", BAD))]))
-    speed = [
-        line("客户端  ↑ ", (rate(rates["up"]), BRIGHT), "    ↓ ", (rate(rates["down"]), MINT)),
-        line(
-            s["interface"], "  接收 ", rate(rates["rx_bytes"]), "    发送 ", rate(rates["tx_bytes"])
-        ),
-    ]
-    if h >= 23 and hist["down"]:
-        n = max(5, min(60, w - 23))
-        speed.append(line(("下载趋势  ", MUTED), (spark(hist["down"], n), MINT)))
-    if a:
-        speed.append(
-            line(
-                "当前身份 ",
-                (len(a["accounts"]), BRIGHT),
-                " / ",
-                len(s.get("roster") or []),
-                "    连接 ",
-                a["anytls"] + a["hysteria2"],
-                "    HY2 ",
-                a["hysteria2"],
-                "   AnyTLS ",
-                a["anytls"],
-            )
-        )
+        quota.append(line(("计量不可用", BAD), "  按 C 检查"))
+    speeds = []
+    chart = bool(m) and any(sum(v is not None for v in points) > 1 for points in hist.values())
+    if h >= 12:
+        hint = "客户端  ·  趋势按各自峰值缩放" if chart and w >= 48 else "客户端"
+        speeds.append(heading("实时速率", w, hint))
+    if not m:
+        speeds.append(line(("上传与下载速率不可用", WARM)))
+    elif h >= 9 or w < 32:
+        for k, name, color in (("up", "上传", BRIGHT), ("down", "下载", MINT)):
+            value = line((rate(r[k]), color))
+            speed = line(name, "  ", " " * max(0, 12 - value.cell_len), value)
+            size = min(72, w - speed.cell_len - 3)
+            if size > 3 and chart:
+                speed.append("   " + spark(hist.get(k, ()), size), style=color)
+            speeds.append(speed)
     else:
-        speed.append(line(("连接统计暂不可用", WARM)))
-    body.append(boxgroup("实时  /  应用连接与网卡速率", speed))
-    health = [unit_line(s), machine(s)]
-    if cert:
-        healthy = cert["days"] > 21 and cert["synchronized"] and cert.get("tcp_tls") == "match"
-        health.append(
-            line(
-                "TLS ",
-                (str(cert["days"]) + " 天", MINT if healthy else WARM),
-                "   ",
-                cert["expires"][:10],
-                "    ",
-                cert["managed_by"],
-                ("  续期已启用", MINT) if cert["renewal"] else ("  检查续期", WARM),
-            )
+        speeds.append(line("上传 ", (rate(r["up"]), BRIGHT), " 下载 ", (rate(r["down"]), MINT)))
+    if h >= 13 and not s.get("nic"):
+        speeds.append(line(("网卡统计不可用", WARM)))
+    elif h >= 13:
+        dev = s["interface"] if w >= 56 else "网卡"
+        speeds.append(line(dev, "  收 ", rate(r["rx_bytes"]), "  发 ", rate(r["tx_bytes"])))
+    sessions = []
+    if h >= 15:
+        sessions.append(heading("应用连接", w, "2 查看设备"))
+    sessions.append(session_line(s, w))
+    if h >= 11 and w < 48 and s.get("sessions"):
+        a = s["sessions"]
+        sessions.append(
+            line("HY2 ", a["hysteria2"], "  AnyTLS ", a["anytls"], "  未归属 ", a["unknown"])
         )
-    body.append(boxgroup("健康", health))
-    return body
+    health = [unit_line(s, w), cert_line(s.get("certificate"), w), machine(s, w)]
+    if h > sum(map(len, (quota, speeds, sessions, health))):
+        health.insert(0, heading("健康", w, "4 维护"))
+    return sections(h, quota, speeds, sessions, health)
 
 
 def device_page(s, index, h, w):
-    entries = s.get("roster") or ["owner"]
+    entries = s.get("roster")
     active = s.get("sessions")
-    table = Table.grid(expand=True, padding=(0, 1))
-    table.add_column(ratio=3, no_wrap=True, overflow="ellipsis")
-    for _ in range(3):
-        table.add_column(justify="right")
-    table.add_row("身份 / 设备别名", "HY2", "AnyTLS", "状态", style="dim")
-    shown = min(len(entries), max(1, h - 13))
-    left = min(len(entries) - shown, max(0, index - shown + 1))
-    for i in range(left, left + shown):
+    rows = [session_line(s, w)]
+    if not entries:
+        return rows + [line(("身份列表不可用", WARM), "  R 重试")]
+    index = min(max(0, index), len(entries) - 1)
+    tight = w < 30
+    status_width = 6 if tight else 10
+    hy, tls = (4, 7) if tight else (6, 8)
+    name_width = max(5, w - status_width - hy - tls)
+    title = "身份 " if name_width >= 10 else ""
+    label = line((f"{title}{index + 1}/{len(entries)}", "bold"))
+    label.truncate(name_width, pad=True)
+    rows.append(line(label, " HY2 AnyTLS  状态" if tight else "   HY2  AnyTLS      状态"))
+    actions = "↑↓选 L查 A增 X撤" if tight else "↑↓ 选择  L 订阅  A 新增  X 撤销"
+    foot = [line((actions, BRIGHT))]
+    if name_width < 26:
+        foot.insert(0, line("" if tight else "选中 ", (entries[index], "bold")))
+    if active and active["unknown"] and w < 56:
+        foot.insert(0, line(("未归属的连接 ", WARM), active["unknown"]))
+    if h >= 9:
+        tip = "按订阅身份计数，所有身份共享额度。最近状态仅限面板打开期间。"
+        foot.append(line((tip if w >= 64 else "按订阅计数，共享额度。", MUTED)))
+    shown = max(1, h - len(rows) - len(foot))
+    start = index // shown * shown
+    for i in range(start, min(start + shown, len(entries))):
         name = entries[i]
         current = active["accounts"].get(name) if active else None
         last = s["recent_seconds"].get(name)
-        state = "在线" if current else (str(last) + " 秒前" if last is not None else "无连接")
+        seen = str(last) + ("s" if tight else " 秒前")
+        state = "在线" if current else (seen if last is not None else "无连接")
         if not active:
             state = "未知"
-        table.add_row(
-            ("› " if i == index else "  ") + name,
-            str(current["hysteria2"]) if current else "—",
-            str(current["anytls"]) if current else "—",
-            state,
-            style="bold black on bright_cyan" if i == index else "green" if current else "",
-        )
-    n = len(active["accounts"]) if active else "?"
-    extra = [line(("每个独立订阅算一个身份。近期状态仅统计面板开启期间。", MUTED))]
-    if active and active["unknown"]:
-        extra.append(line(("未归属的连接  ", WARM), active["unknown"]))
-    return [
-        boxgroup(f"在线身份 {n} / {len(entries)}   ·   当前 {index + 1} / {len(entries)}", [table]),
-        *extra,
-        line("↑ ↓ 选择   L 查看订阅   A 新增   X 撤销所选"),
-    ]
+        label = line(("> " if i == index else "  ") + name)
+        label.truncate(name_width, pad=True)
+        for protocol, cols in (("hysteria2", hy), ("anytls", tls)):
+            label.append(str(current[protocol] if current else "—").rjust(cols))
+        label.append(" " * (status_width - line(state).cell_len) + state)
+        label.stylize("bold reverse" if i == index else "green" if current else "")
+        rows.append(label)
+    return rows + foot
 
 
 def network_page(s, h, w):
-    a = s.get("nic") or {}
+    nic = s.get("nic") or {}
     r = s["rates_Bps"]
     q = s.get("queue") or {}
-    sysinfo = s.get("system") or {}
+    info = s.get("system") or {}
     m = s.get("usage") or {}
-    ena = s["ena"] or {}
+    ena = s.get("ena") or {}
     ram = s.get("service_memory") or {}
-    return [
-        boxgroup(
-            "网卡  /  " + s["interface"],
-            [
-                line(
-                    "接收  ",
-                    (rate(r["rx_bytes"]), BRIGHT),
-                    "    累计 ",
-                    amount(a.get("rx_bytes")),
-                    "    丢弃 ",
-                    a.get("rx_dropped", "—"),
-                ),
-                line(
-                    "发送  ",
-                    (rate(r["tx_bytes"]), MINT),
-                    "    累计 ",
-                    amount(a.get("tx_bytes")),
-                    "    丢弃 ",
-                    a.get("tx_dropped", "—"),
-                ),
-                line(
-                    "TCP ",
-                    sysinfo.get("cc", "—"),
-                    "    根队列 ",
-                    q.get("root", "—"),
-                    "    FQ-CoDel × ",
-                    q.get("fq_codel", "—"),
-                    "    队列丢包 ",
-                    q.get("drops", "—"),
-                ),
-                line(
-                    "带宽限额计数   入 ",
-                    ena.get("bw_in_allowance_exceeded", "—"),
-                    "    出 ",
-                    ena.get("bw_out_allowance_exceeded", "—"),
-                    "    PPS ",
-                    ena.get("pps_allowance_exceeded", "—"),
-                ),
-                line(("驱动统计为累计值，观察变化量判断近期限制。", MUTED)),
-            ],
-        ),
-        boxgroup(
-            "资源",
-            [
-                machine(s),
-                line(
-                    "sing-box ",
-                    amount(ram.get("sing-box")),
-                    "   HAProxy ",
-                    amount(ram.get("haproxy")),
-                    "   TLS ",
-                    amount(ram.get("edge-tls")),
-                    "   计量 ",
-                    amount(ram.get("edge-meter")),
-                ),
-                line(
-                    "磁盘可用 ",
-                    amount(sysinfo.get("disk_available")),
-                    "   运行 ",
-                    round(sysinfo.get("uptime", 0) / 3600, 1),
-                    " h",
-                ),
-            ],
-        ),
-        boxgroup(
-            "防火墙  /  当前计量表",
-            [
-                line(
-                    "限流 ",
-                    m.get("rate_drop", "—"),
-                    "   无效包 ",
-                    m.get("invalid", "—"),
-                    "   内网拦截 ",
-                    m.get("private_block", "—"),
-                    "   超额 ",
-                    m.get("refused", "—"),
-                )
-            ],
-        ),
+    rows = [heading("网卡  " + s["interface"], w)]
+    for key, label, color in (("rx", "接收", BRIGHT), ("tx", "发送", MINT)):
+        k = key + "_bytes"
+        total = amount(nic.get(k))
+        if w < 32:
+            total = total.replace(".0 ", " ").replace(" ", "")
+        value = (rate(r[k]), color) if nic else ("不可用", WARM)
+        row = line(label, " ", value, "  累计 " if w >= 36 else "  ", total)
+        if w >= 60:
+            row.append(
+                f"  丢弃 {nic.get(key + '_dropped', '—')}  错误 {nic.get(key + '_errors', '—')}"
+            )
+        rows.append(row)
+    if w < 60:
+        rows.append(
+            line("丢弃  收 ", nic.get("rx_dropped", "—"), "   发 ", nic.get("tx_dropped", "—"))
+        )
+    rows.append(line("TCP ", info.get("cc", "—"), "  根队列 ", q.get("root", "—")))
+    rows.append(line("FQ-CoDel × ", q.get("fq_codel", "—"), "   队列丢包 ", q.get("drops", "—")))
+    compact = h < 16
+    limits = line(
+        "ENA 累计 " if compact else "",
+        "入 ",
+        ena.get("bw_in_allowance_exceeded", "—"),
+        "  出 ",
+        ena.get("bw_out_allowance_exceeded", "—"),
+        "  PPS ",
+        ena.get("pps_allowance_exceeded", "—"),
+    )
+    if compact:
+        rows.append(limits)
+    else:
+        rows.extend([heading("ENA 限制计数", w, "累计值，观察增量" if w >= 36 else "累计"), limits])
+    resources = [] if compact else [heading("资源", w)]
+    resources.append(machine(s, w))
+    uptime = f"{info['uptime'] / 3600:.1f} h" if "uptime" in info else "—"
+    resources.append(line("磁盘可用 ", amount(info.get("disk_available")), "  运行 ", uptime))
+    for a, b in (("sing-box", "haproxy"), ("edge-tls", "edge-meter")):
+        pair = line(a, " ", amount(ram.get(a)), "  ", b, " ", amount(ram.get(b)))
+        if pair.cell_len <= w:
+            resources.append(pair)
+        else:
+            resources.extend([line(a, " ", amount(ram.get(a))), line(b, " ", amount(ram.get(b)))])
+    firewall = [] if compact else [heading("防火墙", w, "当前计量表 · 包")]
+    firewall += [
+        line("限流 ", m.get("rate_drop", "—"), "   无效包 ", m.get("invalid", "—")),
+        line("内网拦截 ", m.get("private_block", "—"), "   超额 ", m.get("refused", "—")),
     ]
+    return sections(h, rows, resources, firewall)
 
 
-def maintenance(cfg, s):
+def maintenance(cfg, s, h, w):
     cert = s.get("certificate")
-    rows = [line(cfg["domain"]), unit_line(s)]
+    rows = [heading("服务与证书", w)] if h >= 14 else []
+    rows.extend([line(cfg["domain"]), unit_line(s, w)])
     if cert:
         rows += [
-            line("有效期至 ", cert["expires"], "   剩 ", cert["days"], " 天"),
-            line("本机 TCP 443  ", {
-                "match": ("证书匹配", MINT),
-                "mismatch": ("证书不匹配", BAD),
-                "invalid": ("证书验证失败", BAD),
-                "unavailable": ("监听不可用", WARM),
-            }.get(cert.get("tcp_tls"), ("尚未检测", WARM))),
+            line("有效至 ", cert["expires"]),
             line(
-                cert["managed_by"],
+                "TCP 443  ",
+                {
+                    "match": ("证书匹配", MINT),
+                    "mismatch": ("证书不匹配", BAD),
+                    "invalid": ("证书验证失败", BAD),
+                    "unavailable": ("监听不可用", WARM),
+                }.get(cert.get("tcp_tls"), ("尚未检测", WARM)),
                 "  ",
-                ("自动续期已启用", MINT) if cert["renewal"] else ("核对续期任务", WARM),
-                "   ",
-                ("证书已同步", MINT) if cert["synchronized"] else ("需要同步", BAD),
+                ("已同步", MINT) if cert["synchronized"] else ("需要同步", BAD),
             ),
+            line(cert["managed_by"], "  ", cert_line(cert, 40)) if w >= 36 else cert_line(cert, w),
         ]
     else:
         rows.append(line(("无法读取证书", BAD)))
-    return [
-        boxgroup("服务与证书", rows),
-        boxgroup(
-            "操作  /  变更需二次确认",
-            [
-                line(
-                    ("C ", BRIGHT),
-                    "健康检查     ",
-                    ("U ", BRIGHT),
-                    "到期续签检查     ",
-                    ("F ", BRIGHT),
-                    "重新加载证书",
-                ),
-                line(("B ", BRIGHT), "重启协议     ", ("K ", BRIGHT), "轮换全部订阅和密码"),
-                line(
-                    ("I ", BRIGHT),
-                    "查看安装命令   ",
-                    ("D ", BRIGHT),
-                    "开关分发   当前 ",
-                    ("已开启", MINT) if s.get("distribution") else "已关闭",
-                ),
-                line(("G ", BRIGHT), "更换安装地址   ", ("L ", BRIGHT), "查看主订阅"),
-                line(("P ", BRIGHT), "仅刷新订阅与安装包，TCP 连接活跃时取消"),
-                line(("T ", BRIGHT), "检查服务器到 ChatGPT 的 HTTPS 证书"),
-            ],
+    state = {True: "已开启", False: "已关闭", None: "未知"}[s.get("distribution")]
+    actions = [
+        heading("操作", w, "变更需二次确认"),
+        line(("C ", BRIGHT), "健康检查    ", ("T ", BRIGHT), "ChatGPT 证书"),
+        line(("U ", BRIGHT), "到期续签    ", ("F ", BRIGHT), "重载证书"),
+        line(("B ", BRIGHT), "重启协议    ", ("K ", WARM), "轮换全部凭据"),
+        line(("I ", BRIGHT), "安装命令    ", ("L ", BRIGHT), "主订阅"),
+        line(("D ", BRIGHT), "切换分发 ", (state, "bold"), "  ", ("G ", BRIGHT), "换安装地址"),
+        line(
+            ("P ", BRIGHT),
+            "刷新订阅与安装包，TCP 活跃时取消" if w >= 36 else "空闲时刷新订阅与安装包",
         ),
-        line(("TLS 1.3 + ECH 适用于兼容客户端。外部仍可见公网域名与流量规模。", MUTED)),
     ]
+    if w >= 64 and h >= 14:
+        actions.append(
+            line(("TLS 1.3 + ECH 适用于兼容客户端。外部仍可见公网域名与流量规模。", MUTED))
+        )
+    return sections(h, rows, actions)
 
 
-def render(cfg, s, hist, page, index, w, h, note=""):
-    items = top(cfg, s, page, w)
-    if page == 1:
-        items += summary(cfg, s, hist, w, h)
-    elif page == 2:
-        items += device_page(s, index, h, w)
-    elif page == 3:
-        items += network_page(s, h, w)
-    else:
-        items += maintenance(cfg, s)
+def render(cfg, s, hist, page, index, w, h, note="", offset=0):
+    w = min(116, w)
+    head = top(cfg, s, page, w)
+    foot = []
     if s["unavailable"]:
-        items.append(line(("暂不可用  " + ", ".join(s["unavailable"]), WARM)))
+        missing = "、".join(SOURCES.get(k, k) for k in s["unavailable"])
+        foot.append(line(("暂不可用  " + missing, WARM)))
     if note:
-        items.append(line((note, BRIGHT)))
-    items.append(line((" 1–4 切换   L 订阅   C 检查   R 刷新   Q 退出", MUTED)))
-    return Group(*items)
+        foot.append(line((note, BRIGHT)))
+    keys = "L 订阅  C 检查  R 刷新  Q 退出"
+    if w >= 48:
+        keys = "1–4 切换页面    " + keys
+    elif w < 30:
+        keys = "L订阅 C检查 R刷新 Q 退出" if w >= 24 else "Q 退出"
+    foot.append(line((keys, "bold")))
+    room = max(0, h - len(head) - len(foot))
+    if page == 1:
+        rows = summary(cfg, s, hist, w, room)
+    elif page == 2:
+        rows = device_page(s, index, room, w)
+    elif page == 3:
+        rows = network_page(s, room, w)
+    else:
+        rows = maintenance(cfg, s, room, w)
+    if page in (3, 4) and len(rows) > room >= 2:
+        size = room - 1
+        pages = (len(rows) + size - 1) // size
+        current = offset % pages
+        rows = rows[current * size : (current + 1) * size]
+        rows.append(line(("↑↓ 翻页  ", BRIGHT), f"{current + 1}/{pages}"))
+    if len(rows) + 1 < room:
+        rows.insert(0, line())
+    if len(rows) < room:
+        rows.append(line())
+    body = head + rows[:room]
+    return Group(*body[: max(0, h - len(foot))], *foot[-h:])
+
+
+def paint(c, view, before, w, h):
+    """Send only changed rows in one flush, erasing leftovers after a shorter page."""
+    frame = c.render_lines(view, c.options.update(width=w), pad=True)[:h]
+    frame[-1:-1] = [[Segment(" " * w)]] * (h - len(frame))
+    previous = before[2] if before and before[:2] == (w, h) else []
+    with c:
+        if not previous:
+            c.clear()
+        for i, row in enumerate(frame):
+            if i >= len(previous) or row != previous[i]:
+                c.update_screen_lines([row], y=i)
+    return w, h, frame
 
 
 def keypress(timeout):
+    import termios
+    import tty
+
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     try:
@@ -483,12 +554,17 @@ def operation(c, key, who, s):
         return ask(message + "  输入 yes 确认，回车取消") == "yes"
 
     def run(*args, private=False, answer=""):
-        p = sp.run([CLI, *args], input=answer, text=True, capture_output=True, timeout=340)
+        try:
+            p = sp.run([CLI, *args], input=answer, text=True, capture_output=True, timeout=340)
+        except (OSError, sp.TimeoutExpired):
+            c.print(Text("操作中断或超时，请先按 C 检查状态。", style=BAD))
+            return False
         if p.returncode != 0 and args[0] == "tls-check" and p.stdout.strip():
             c.print(Text(p.stdout.rstrip()))
             return False
         if p.returncode != 0:
-            msg = re.sub(r"[a-zA-Z0-9_-]{36,}", "[hidden]", p.stderr.strip())[:280]
+            msg = re.sub(r"https?://\S+|[a-zA-Z0-9_-]{32,}", "[hidden]", p.stderr.strip())[:280]
+            msg = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", msg)
             c.print(Text(msg or "操作未完成，请执行 sudo proxyctl check", style=BAD))
             return False
         if private:
@@ -515,7 +591,9 @@ def operation(c, key, who, s):
             args = ["link"] if name == "owner" else ["device", "link", name]
             run(*args, options[val], private=True)
 
-    if key == "l":
+    if who is None and key in ("l", "a", "x"):
+        c.print(Text("无法读取设备列表，请返回后按 R 刷新。", style=WARM))
+    elif key == "l":
         link(who)
     elif key == "c":
         run("check")
@@ -535,6 +613,8 @@ def operation(c, key, who, s):
     elif key == "i":
         c.print("安装命令只包含发布包。请在新的独立服务器上执行。")
         run("installer", "verified", private=True)
+    elif key == "d" and s.get("distribution") is None:
+        c.print(Text("无法读取分发状态，请返回后按 R 刷新。", style=WARM))
     elif key in ("d", "g"):
         action = "rotate" if key == "g" else ("disable" if s["distribution"] else "enable")
         words = {"rotate": "换新安装地址", "enable": "开启私有分发", "disable": "关闭私有分发"}
@@ -572,51 +652,56 @@ def main(cfg, argv, snapshot=False):
     args = p.parse_args(argv)
     c = Console(highlight=False)
     telemetry = Sample(cfg)
-    hist = {"down": collections.deque(maxlen=80)}
+    hist = {k: collections.deque(maxlen=80) for k in ("up", "down")}
     page = args.page
     index = 0
+    offset = 0
 
     def sample(force=False):
         s = telemetry.refresh(time.monotonic(), force)
-        hist["down"].append(s["rates_Bps"]["down"] or 0)
+        for k, points in hist.items():
+            points.append(s["rates_Bps"][k])
         return s
 
     first = sample()
-    if snapshot or args.json or args.once or not (sys.stdin.isatty() and c.is_terminal):
+    if (
+        snapshot
+        or args.json
+        or args.once
+        or c.is_dumb_terminal
+        or not (sys.stdin.isatty() and c.is_terminal)
+    ):
         time.sleep(0.5)
         s = sample()
         if args.json:
             print(json.dumps(s, ensure_ascii=False))
         else:
-            c.print(render(cfg, s, hist, page, index, c.width, max(26, c.height)))
+            height = max(26, c.height, len(s.get("roster") or []) + 12 if page == 2 else 0)
+            c.print(render(cfg, s, hist, page, index, c.width, height))
         return
     try:
-        with c.screen(hide_cursor=True) as screen:
+        with c.screen(hide_cursor=True):
             s = first
+            before = None
             tick = time.monotonic() + args.interval
             while True:
-                roster = s["roster"] or ["owner"]
-                index = min(max(index, 0), len(roster) - 1)
-                view = render(cfg, s, hist, page, index, c.width, c.height)
-                if c.height < 18 or c.width < 48:
-                    view = Group(
-                        line(("Edge Proxy", BRIGHT), "  ", badge(s)),
-                        line(
-                            "↑ ", rate(s["rates_Bps"]["up"]), "   ↓ ", rate(s["rates_Bps"]["down"])
-                        ),
-                        line("请放大终端至 48 列 × 18 行以上。"),
-                        line("Q 退出，单次查看用 proxyctl stats"),
-                    )
-                screen.update(view)
+                roster = s.get("roster") or [None]
+                w, h = c.size
+                view = render(cfg, s, hist, page, index, w, h, offset=offset)
+                before = paint(c, view, before, w, h)
                 key = keypress(tick - time.monotonic())
                 if key == "q":
                     break
+                if key in ("1", "2", "3", "4", "right", "left"):
+                    offset = 0
                 if key in ("1", "2", "3", "4"):
                     page = int(key)
                 if key in ("right", "left"):
                     page = (page - 1 + (1 if key == "right" else -1)) % 4 + 1
                 if page == 2 and key in ("up", "down"):
                     index = (index + (-1 if key == "up" else 1)) % len(roster)
+                if page in (3, 4) and key in ("up", "down"):
+                    offset += -1 if key == "up" else 1
                 if (
                     key in ("c", "l")
                     or (page == 2 and key in ("x", "a"))
@@ -627,9 +712,13 @@ def main(cfg, argv, snapshot=False):
                         operation(c, key, who, s)
                     finally:
                         c.show_cursor(False)
+                    before = None
                     key = "r"
                 if key == "r" or time.monotonic() >= tick:
+                    selected = roster[index]
                     s = sample(key == "r")
+                    updated = s.get("roster") or []
+                    index = updated.index(selected) if selected in updated else 0
                     tick = time.monotonic() + args.interval
     except (KeyboardInterrupt, EOFError):
         pass

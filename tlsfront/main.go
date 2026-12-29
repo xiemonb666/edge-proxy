@@ -31,8 +31,15 @@ var (
 	check                        = flag.Bool("check", false, "validate TLS files and exit")
 	current                      atomic.Pointer[context]
 	accepted, negotiated, failed atomic.Uint64
+	busy, handshakeEOF           atomic.Uint64
+	routeFailed, relayFailed     atomic.Uint64
+	relayIdle, closeFailed       atomic.Uint64
+	closeTLS, closeBackend       atomic.Uint64
+	errRelayIdle                 = errors.New("relay idle")
+	errRelayClose                = errors.New("relay shutdown failed")
 	invalid                      = errors.New("invalid ECH key file")
-	pool                         = sync.Pool{New: func() any { b := make([]byte, 32768); return &b }}
+	fromTLS                      = newBufferPool(16 << 10)
+	toTLS                        = newBufferPool(32 << 10)
 )
 
 type context struct {
@@ -138,37 +145,155 @@ func reload() error {
 	return nil
 }
 
-// The HAProxy frontend owns connection limits and inactivity timeouts. Preserve
-// half-closes for requests that finish writing before their response arrives.
-func copyStream(dst net.Conn, src net.Conn, done chan<- error) {
-	buf := pool.Get().(*[]byte)
-	_, err := io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *buf)
+func newBufferPool(size int) *sync.Pool {
+	return &sync.Pool{New: func() any { b := make([]byte, size); return &b }}
+}
+
+func releaseBuffer(pool *sync.Pool, buf *[]byte) {
 	clear(*buf)
 	pool.Put(buf)
+}
+
+// HAProxy normally closes idle connections at 15 minutes. Both pumps may
+// instead be blocked on the loopback backend, unable to see a frontend
+// disconnect. Check for a fully stalled relay once a minute as a backstop.
+const relayStallTimeout = 16 * time.Minute
+
+type relayActivity struct {
+	progress atomic.Bool
+	start    time.Time
+	watching atomic.Bool
+	last     atomic.Int64
+}
+
+// Use the supplied buffer directly. io.CopyBuffer may bypass it via ReaderFrom
+// or WriterTo, and masking those methods with wrappers allocates per stream.
+func (a *relayActivity) transfer(dst io.Writer, src io.Reader, buf []byte) error {
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			written, err := dst.Write(buf[:n])
+			if err != nil {
+				return err
+			}
+			if written != n {
+				return io.ErrShortWrite
+			}
+			if a.watching.Load() {
+				a.last.Store(int64(time.Since(a.start)))
+			} else if !a.progress.Load() {
+				// Avoid a clock read or an atomic write on every chunk.
+				a.progress.Store(true)
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
+func (a *relayActivity) wait(done <-chan error, idle time.Duration) error {
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
+	for quiet := time.Duration(0); ; {
+		select {
+		case err := <-done:
+			if err != nil && err != errRelayClose {
+				return err
+			}
+			// CloseWrite can fail after EOF with reverse data still in flight.
+			// Prefer a transfer error or timeout over a shutdown error.
+			if tail := a.waitTail(done, idle, timer); tail != nil {
+				return tail
+			}
+			return err
+		case <-timer.C:
+			if a.progress.Swap(false) {
+				quiet = 0
+			} else {
+				quiet += time.Minute
+				if quiet >= relayStallTimeout {
+					return errRelayIdle
+				}
+			}
+			timer.Reset(time.Minute)
+		}
+	}
+}
+
+func (a *relayActivity) waitTail(done <-chan error, idle time.Duration, timer *time.Timer) error {
+	select {
+	case err := <-done:
+		return err
+	default:
+	}
+	// Publishing watching publishes start to the remaining writer.
+	a.start = time.Now()
+	a.watching.Store(true)
+	timer.Reset(idle)
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-timer.C:
+			remaining := idle - (time.Since(a.start) - time.Duration(a.last.Load()))
+			if remaining <= 0 {
+				select {
+				case err := <-done:
+					return err
+				default:
+					return errRelayIdle
+				}
+			}
+			timer.Reset(remaining)
+		}
+	}
+}
+
+func copyStream(dst net.Conn, src net.Conn, pool *sync.Pool, activity *relayActivity, done chan<- error) {
+	buf := pool.Get().(*[]byte)
+	err := activity.transfer(dst, src, *buf)
+	releaseBuffer(pool, buf)
 	if err == nil {
 		if s, ok := dst.(interface{ CloseWrite() error }); ok {
-			err = s.CloseWrite()
+			if s.CloseWrite() != nil {
+				if _, tlsSide := dst.(*tls.Conn); tlsSide {
+					closeTLS.Add(1)
+				} else {
+					closeBackend.Add(1)
+				}
+				err = errRelayClose
+			}
 		}
 	}
 	done <- err
 }
 
 func route(secure *tls.Conn, state *context, st tls.ConnectionState) net.Conn {
+	return routeWithDial(secure, state, st.NegotiatedProtocol, net.DialTimeout)
+}
+
+func routeWithDial(secure io.Reader, state *context, alpn string, dial func(string, string, time.Duration) (net.Conn, error)) net.Conn {
 	// The protocol backend still checks each username and password. Use the
 	// same 32-byte discriminator as the original HAProxy map. Short requests
 	// may be split across TLS records, never assume a single complete Read.
 	// Keep the complete first frame in one write. Some clients divide the
 	// initial TLS data across multiple records. A digest-only write would
 	// leave the backend without a padding length.
-	head := pool.Get().(*[]byte)
+	head := fromTLS.Get().(*[]byte)
 	prefix := *head
-	defer func() { clear(*head); pool.Put(head) }()
+	defer releaseBuffer(fromTLS, head)
 	n := 0
+	var eof bool
 	for n < 32 {
 		m, err := secure.Read(prefix[n:])
-		if err != nil || m == 0 {
+		if m == 0 || (err != nil && err != io.EOF) {
 			return nil
 		}
+		eof = err == io.EOF
 		n += m
 		if n < 32 && bytes.Contains(prefix[:n], []byte("\r\n\r\n")) {
 			possible := false
@@ -182,9 +307,12 @@ func route(secure *tls.Conn, state *context, st tls.ConnectionState) net.Conn {
 				break
 			}
 		}
+		if eof && n < 32 {
+			return nil
+		}
 	}
 	path := "127.0.0.1:16081"
-	if st.NegotiatedProtocol == "h2" {
+	if alpn == "h2" {
 		path = "127.0.0.1:16082"
 	}
 	match := 0
@@ -194,12 +322,18 @@ func route(secure *tls.Conn, state *context, st tls.ConnectionState) net.Conn {
 		}
 		if match == 1 {
 			if n < 34 {
+				if eof {
+					return nil
+				}
 				if _, err := io.ReadFull(secure, prefix[n:34]); err != nil {
 					return nil
 				}
 				n = 34
 			}
 			first := 34 + int(binary.BigEndian.Uint16(prefix[32:34]))
+			if eof && n < first {
+				return nil
+			}
 			if first > len(prefix) {
 				next := make([]byte, first)
 				copy(next, prefix[:n])
@@ -215,11 +349,16 @@ func route(secure *tls.Conn, state *context, st tls.ConnectionState) net.Conn {
 			path = "127.0.0.1:16080"
 		}
 	}
-	dst, err := net.DialTimeout("tcp4", path, 2*time.Second)
+	dst, err := dial("tcp4", path, 2*time.Second)
 	if err != nil {
 		return nil
 	}
-	if _, err = dst.Write(prefix[:n]); err != nil {
+	if err = dst.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		dst.Close()
+		return nil
+	}
+	written, err := dst.Write(prefix[:n])
+	if err != nil || written != n || dst.SetWriteDeadline(time.Time{}) != nil {
 		dst.Close()
 		return nil
 	}
@@ -228,11 +367,16 @@ func route(secure *tls.Conn, state *context, st tls.ConnectionState) net.Conn {
 
 func serve(raw net.Conn) {
 	defer raw.Close()
-	_ = raw.SetDeadline(time.Now().Add(8 * time.Second))
+	if raw.SetDeadline(time.Now().Add(8*time.Second)) != nil {
+		failed.Add(1)
+		return
+	}
 	state := current.Load()
 	secure := tls.Server(raw, state.config)
 	if err := secure.Handshake(); err != nil {
-		if err != io.EOF {
+		if err == io.EOF {
+			handshakeEOF.Add(1)
+		} else {
 			failed.Add(1)
 		}
 		return
@@ -244,20 +388,33 @@ func serve(raw net.Conn) {
 	accepted.Add(1)
 	dst := route(secure, state, st)
 	if dst == nil {
+		routeFailed.Add(1)
 		return
 	}
 	defer dst.Close()
-	_ = raw.SetDeadline(time.Time{})
-	end := make(chan error, 2)
-	go copyStream(dst, secure, end)
-	go copyStream(secure, dst, end)
-	if err := <-end; err != nil {
+	if raw.SetDeadline(time.Time{}) != nil {
+		relayFailed.Add(1)
 		return
 	}
-	limit := time.Now().Add(12 * time.Second)
-	_ = raw.SetDeadline(limit)
-	_ = dst.SetDeadline(limit)
-	<-end
+	end := make(chan error, 2)
+	var activity relayActivity
+	var pumps sync.WaitGroup
+	pumps.Go(func() { copyStream(dst, secure, fromTLS, &activity, end) })
+	pumps.Go(func() { copyStream(secure, dst, toTLS, &activity, end) })
+	err := activity.wait(end, 12*time.Second)
+	if err != nil {
+		// Unblock both directions before releasing the connection slot.
+		raw.Close()
+		dst.Close()
+	}
+	pumps.Wait()
+	if err == errRelayIdle {
+		relayIdle.Add(1)
+	} else if err == errRelayClose {
+		closeFailed.Add(1)
+	} else if err != nil {
+		relayFailed.Add(1)
+	}
 }
 
 func main() {
@@ -270,12 +427,15 @@ func main() {
 		fmt.Println("TLS certificate and ECH key OK")
 		return
 	}
+	limit := make(chan struct{}, 1024)
 	sig := make(chan os.Signal, 4)
 	signal.Notify(sig, syscall.SIGHUP, syscall.SIGUSR1)
 	go func() {
 		for s := range sig {
 			if s == syscall.SIGUSR1 {
-				log.Printf("TLS totals accepted=%d ech=%d failed=%d", accepted.Load(), negotiated.Load(), failed.Load())
+				log.Printf("TLS totals accepted=%d ech=%d failed=%d active=%d busy=%d handshake_eof=%d route_failed=%d relay_failed=%d relay_idle=%d close_failed=%d close_tls=%d close_backend=%d",
+					accepted.Load(), negotiated.Load(), failed.Load(), len(limit), busy.Load(), handshakeEOF.Load(),
+					routeFailed.Load(), relayFailed.Load(), relayIdle.Load(), closeFailed.Load(), closeTLS.Load(), closeBackend.Load())
 			} else if err := reload(); err != nil {
 				log.Print("reload rejected, previous TLS context retained")
 			} else {
@@ -303,7 +463,6 @@ func main() {
 	if err = os.Chmod(*listener, 0660); err != nil {
 		log.Fatal("socket permission failure")
 	}
-	limit := make(chan struct{}, 1024)
 	for {
 		conn, err := sock.AcceptUnix()
 		if err != nil {
@@ -314,6 +473,7 @@ func main() {
 		case limit <- struct{}{}:
 			go func() { defer func() { <-limit }(); serve(conn) }()
 		default:
+			busy.Add(1)
 			conn.Close()
 		}
 	}

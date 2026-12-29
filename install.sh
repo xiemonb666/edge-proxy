@@ -9,7 +9,8 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]];then
     echo 'sudo bash install.sh example.org --email admin@example.org --agree-tos'
     echo 'sudo bash install.sh example.org --cert-chain /path/fullchain.pem --cert-key /path/privkey.pem'
     echo '--label Gateway --interface eth0 --ssh-port 22 --ipv4 ADDRESS --ipv6 ADDRESS'
-    echo '--cap-gb 800 --wire-gb 1800 --lanes 6 --lane-mbps 153'
+    echo '--cap-gb 800 --wire-gb 1800 --lane-mbps 153'
+    echo 'Download lanes adapt to CPU, memory and TX queues. Optional override: --lanes 2..10.'
     exit 0
 fi
 [[ $EUID == 0 ]] || { echo 'Use sudo bash install.sh' >&2; exit 1; }
@@ -48,9 +49,14 @@ if [[ ! -e /etc/edge-proxy/settings.json ]]; then
     echo '本机将启用防火墙、流量上限与网络调优，其他入站服务会受限。'
     echo '把域名的 A 记录直接指向本机公网 IPv4。可选的 AAAA 应指向本机 IPv6。'
     if [[ -z $domain && -t 0 ]];then read -r -p '输入域名，不加 https:// 或路径  ' domain;fi
-    domain=${domain,,}
-    domain=${domain%.}
-    [[ $domain =~ ^[a-z0-9][a-z0-9.-]*\.[a-z][a-z0-9-]+$ ]] || { echo 'Supply a valid domain.' >&2; exit 1; }
+else
+    echo '━━ Edge Proxy    更新现有服务，保留凭据与本月账本 ━━'
+    [[ ${#args[@]} == 0 && -z $email && $terms == no ]] || { echo 'Updates preserve the original settings. Omit first-install flags.' >&2;exit 1; }
+fi
+# Validate using the deployment parser before ACME requests or package changes.
+# Recheck the same inputs under the admin lock at deployment.
+domain=$(timeout 30 /usr/bin/python3 -IB src/setup.py --preflight "${args[@]}" -- "$domain")
+if [[ $first == yes ]]; then
     if [[ -n $chain || -n $key ]];then
         [[ -f $chain && -f $key && -r $chain && -r $key && $chain == /* && $key == /* ]] || { echo 'Absolute path to both certificate files required' >&2;exit 1; }
         openssl verify -verify_hostname "$domain" -untrusted "$chain" "$chain" >/dev/null
@@ -73,9 +79,6 @@ if [[ ! -e /etc/edge-proxy/settings.json ]]; then
     if [[ -z $chain && -n $(ss -Hlnt '( sport = :80 )') ]]; then
         echo 'Port 80 is in use. Pass a certificate pair if you manage your own renewal.' >&2;exit 1
     fi
-else
-    echo '━━ Edge Proxy    更新现有服务，保留凭据与本月账本 ━━'
-    [[ ${#args[@]} == 0 && -z $email && $terms == no ]] || { echo 'Updates preserve the original settings. Omit first-install flags.' >&2;exit 1; }
 fi
 case "$(dpkg --print-architecture)" in
     amd64) arch=amd64; digest=10e833d93a3ba22dceb1d2c20568f4e8f018c974cf48440519decf1a7431ef92 ;;

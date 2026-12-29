@@ -1,6 +1,7 @@
 """Verify that cache refresh and dial failures only update future route choices."""
 
 import concurrent.futures
+import copy
 import http.client
 import io
 import queue
@@ -17,11 +18,150 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client"))
 import smart
 import decisions
-from profiles import make
+from profiles import make, render
 
 
 HOST = "static.example.org"
 URL = "https://" + HOST + "/check.txt"
+
+
+class PoolTest(unittest.TestCase):
+    settings = dict(
+        domain="edge.example.org", ipv4="192.0.2.1", ipv6="2001:db8::1",
+        label="Lab", lanes=6, lane_mbps=153, _ech_public="synthetic",
+    )
+
+    def plan(self, source):
+        with patch.object(smart, "port", side_effect=[10101, 10102, 10103]):
+            return smart.plan(source, [URL], 10100, None)[0]
+
+    def test_generated_inline_pool_roundtrip(self):
+        for lite, private, changes in (
+            (True, False, dict(ipv6="", _ech_public="")),
+            (True, True, {}),
+            (False, False, {}),
+            (False, False, dict(lanes=2, lane_mbps=1, ipv6="")),
+            (False, True, dict(lanes=10, lane_mbps=1000)),
+        ):
+            with self.subTest(lite=lite, private=private, changes=changes):
+                raw = render(make({**self.settings, **changes}, lite=lite, private=private))
+                source = smart.yaml.safe_load(
+                    raw.replace("@HY@", "H" * 43).replace("@AT@", "A" * 43)
+                )
+                before = copy.deepcopy(source)
+                cfg = self.plan(source)
+                self.assertEqual(source, before)
+                self.assertEqual(cfg["proxy-providers"], before["proxy-providers"])
+                self.assertEqual(cfg["proxy-groups"][:-1], before["proxy-groups"])
+                self.assertEqual(cfg["proxies"], before["proxies"])
+                lane = cfg["proxy-providers"]["DLPool"]["payload"][0]
+                self.assertEqual(lane["password"], "H" * 43)
+                lane["password"] = "other"
+                self.assertEqual(source, before)
+
+    def test_legacy_explicit_lanes(self):
+        source = make(self.settings)
+        source["proxy-groups"] = [g for g in source["proxy-groups"] if g["name"] != "On demand"]
+        next(g for g in source["proxy-groups"] if g["name"] == "Adaptive transfer")["proxies"][0] = "DL · Adaptive"
+        lanes = source.pop("proxy-providers")["DLPool"]["payload"]
+        for i, lane in enumerate(lanes):
+            version = 6 if i % 2 == 0 else 4
+            lane.update({
+                "name": f"DL{i + 1} · Hysteria 2 · IPv{version} 优先",
+                "ip-version": f"ipv{version}-prefer", "handshake-timeout": 1,
+            })
+        source["proxies"].extend(lanes)
+        parallel = next(g for g in source["proxy-groups"] if g["name"] == "Parallel")
+        del parallel["use"], parallel["empty-fallback"]
+        parallel["proxies"] = [n["name"] for n in lanes]
+        self.assertNotIn("proxy-providers", self.plan(source))
+        del source["rule-providers"]
+        self.assertNotIn("rule-providers", self.plan(source))
+        for field, value in (("use", ["hidden"]), ("empty-fallback", "DIRECT")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                parallel[field] = value
+                self.plan(source)
+            del parallel[field]
+        source["proxies"][0]["dialer-proxy"] = "DIRECT"
+        with self.assertRaises(ValueError):
+            self.plan(source)
+        del source["proxies"][0]["dialer-proxy"]
+        source["proxies"][0]["ech-opts"]["path"] = "./local"
+        with self.assertRaises(ValueError):
+            self.plan(source)
+
+    def test_no_remote_provider_or_extra_hooks(self):
+        for field, value in (
+            ("type", "http"), ("type", "file"), ("url", "https://example.org/data"),
+            ("path", "./nodes.yaml"), ("override", {"skip-cert-verify": True}),
+            ("health-check", {"enable": True}), ("health-check", {"enable": 0}),
+            ("health-check", {"enable": False, "url": "https://example.org/"}),
+            ("header", {}), ("payload", None), ("payload", []), ("payload", [None] * 2),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                source = make(self.settings)
+                source["proxy-providers"]["DLPool"][field] = value
+                self.plan(source)
+        for count in (1, 11):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                self.plan(make({**self.settings, "lanes": count}))
+        for providers in (None, {}, {"extra": {"type": "inline"}}):
+            with self.subTest(providers=providers), self.assertRaises(ValueError):
+                source = make(self.settings)
+                if providers:
+                    source["proxy-providers"].update(providers)
+                else:
+                    source["proxy-providers"] = providers
+                self.plan(source)
+        source = make(self.settings)
+        del source["proxy-providers"]
+        with self.assertRaises(ValueError):
+            self.plan(source)
+
+    def test_only_generated_lanes_and_groups(self):
+        for field, value in (
+            ("type", "anytls"), ("name", "DL1 · Hysteria 2 · Dual"),
+            ("password", "other"), ("sni", "other.example.org"), ("port", 8443),
+            ("server", "192.0.2.2"), ("ip-version", "ipv4-prefer"),
+            ("skip-cert-verify", True), ("skip-cert-verify", 0),
+            ("handshake-timeout", 1), ("alpn", ["h2"]), ("udp", 1),
+            ("down", "154 Mbps"), ("dialer-proxy", "DIRECT"), ("ca", "./extra.pem"),
+            ("ech-opts", {"enable": False}), ("ech-opts", {"enable": True, "config": "other"}),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                source = make(self.settings)
+                source["proxy-providers"]["DLPool"]["payload"][1][field] = value
+                self.plan(source)
+        for down in ("0 Mbps", "1001 Mbps", "1 Mbps\n", "1.5 Mbps", "1 mbps", 1, None):
+            with self.subTest(down=down), self.assertRaises(ValueError):
+                source = make(self.settings)
+                for lane in source["proxy-providers"]["DLPool"]["payload"]:
+                    lane["down"] = down
+                self.plan(source)
+        for field, value in (
+            ("empty-fallback", "DIRECT"), ("proxies", []), ("use", ["DLPool", "other"]),
+            ("strategy", "consistent-hashing"), ("url", "https://example.org/"),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                source = make(self.settings)
+                parallel = next(g for g in source["proxy-groups"] if g["name"] == "Parallel")
+                parallel[field] = value
+                self.plan(source)
+        source = make(self.settings)
+        source["proxy-groups"][0]["use"] = ["DLPool"]
+        with self.assertRaises(ValueError):
+            self.plan(source)
+
+    def test_cloned_unsafe_templates_are_rejected(self):
+        for field, value in (
+            ("dialer-proxy", "DIRECT"), ("skip-cert-verify", True),
+            ("ech-opts", {"enable": True, "config": "synthetic", "path": "local"}),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                source = make(self.settings)
+                for node in source["proxies"] + source["proxy-providers"]["DLPool"]["payload"]:
+                    node[field] = value
+                self.plan(source)
 
 
 class PolicyTest(unittest.TestCase):
@@ -492,6 +632,33 @@ class SupervisorTest(unittest.TestCase):
 
 
 class BackgroundTest(unittest.TestCase):
+    def test_scope_includes_host_overrides_but_not_credentials(self):
+        def scope(ipv6, password):
+            cfg = {
+                "secret": "controller-secret",
+                "proxies": [dict(server="edge.example.org", port=443, password=password)],
+                "hosts": {"edge.example.org": ["192.0.2.1", ipv6]},
+            }
+            proc, cache = Mock(), Mock()
+            proc.poll.return_value = None
+            cache.get.return_value = (1, 0, 0)
+            with (
+                patch.object(smart, "network_key", return_value=b"network") as identify,
+                patch.object(smart, "select"),
+                patch("builtins.print"),
+            ):
+                smart.supervise(
+                    proc, cfg, {HOST: "opt"}, "Lab", (1, 2, 3), [URL],
+                    queue.Queue(), cache, "auto", True,
+                )
+            return identify.call_args.args[0]
+
+        original = scope("2001:db8::1", "first-password")
+        self.assertNotIn("controller-secret", original)
+        self.assertNotIn("first-password", original)
+        self.assertEqual(original, scope("2001:db8::1", "second-password"))
+        self.assertNotEqual(original, scope("2001:db8::2", "first-password"))
+
     def test_hot_cache_no_probe(self):
         source = "https://static.example.org/check.txt"
         host = "static.example.org"

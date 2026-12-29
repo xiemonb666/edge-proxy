@@ -10,18 +10,22 @@ import secrets
 from base import SOURCE, dump
 from privacy import frontend
 from firewall import valid_device
-from profiles import make, native, render, server, share_links
 
 
 def credentials():
     return {key: secrets.token_urlsafe(32) for key in ("TOKEN", "HY", "AT")}
 
 
-def validate(s):
+def validate_domain(domain):
     if not re.fullmatch(
-        r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}", s["domain"]
+        r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+        r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", domain
     ):
         raise ValueError("Expected a fully qualified ASCII DNS name")
+
+
+def validate(s):
+    validate_domain(s["domain"])
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,26}", s["label"]) or s["label"].lower() in {
         "auto",
         "parallel",
@@ -33,18 +37,27 @@ def validate(s):
         "anytls",
     }:
         raise ValueError("Invalid label")
+    if not isinstance(s["ipv4"], str) or not isinstance(s.get("ipv6", ""), str):
+        raise ValueError("Expected public interface address strings")
     ipaddress.IPv4Address(s["ipv4"])
     if s.get("ipv6"):
+        if "%" in s["ipv6"]:
+            raise ValueError("An IPv6 zone ID is not valid for a public gateway")
         ipaddress.IPv6Address(s["ipv6"])
     valid_device(s["interface"])
     if not s["ssh_ports"] or any(
-        type(i) != int or not 1 <= i < 65536 or i in (80, 443) for i in s["ssh_ports"]
+        type(i) is not int or not 1 <= i < 65536 or i in (80, 443) for i in s["ssh_ports"]
     ):
         raise ValueError("Invalid SSH port(s)")
-    if not 2 <= int(s["lanes"]) <= 10 or not 1 <= int(s["lane_mbps"]) <= 1000:
+    if (type(s["lanes"]) is not int or not 2 <= s["lanes"] <= 10
+            or type(s["lane_mbps"]) is not int or not 1 <= s["lane_mbps"] <= 1000):
         raise ValueError("Choose 2 to 10 lanes and 1 to 1000 Mbps per lane")
+    if "auto_lanes" in s and type(s["auto_lanes"]) is not bool:
+        raise ValueError("Invalid automatic lane flag")
+    if "memory_mib" in s and (type(s["memory_mib"]) is not int or s["memory_mib"] < 1):
+        raise ValueError("Invalid memory budget")
     for k in ["client_bytes", "wire_bytes", "test_bytes"]:
-        if type(s[k]) != int or not 0 < s[k] < 2**62:
+        if type(s[k]) is not int or not 0 < s[k] < 2**62:
             raise ValueError("Invalid limit")
     if s["wire_bytes"] < s["client_bytes"]:
         raise ValueError("Invalid interface cap")
@@ -61,6 +74,9 @@ def device_id(name):
 
 
 def rendered(cfg, auth, devices=None):
+    # The read-only installer check runs before apt installs PyYAML.
+    from profiles import make, native, render, server, share_links
+
     validate(cfg)
     if devices and len(devices) > 64:
         raise ValueError("Too many device profiles")
@@ -132,8 +148,8 @@ def rendered(cfg, auth, devices=None):
         unique = {c[k] for _, c in entries for k in ("HY", "AT", "TOKEN")}
         if len(unique) != 3 * len(entries):
             raise ValueError("Duplicate device secret")
-        auth_rule = next(l for l in front.splitlines() if "use_backend session if " in l)
-        path_rule = next(l for l in front.splitlines() if "acl personal path" in l)
+        auth_rule = next(line for line in front.splitlines() if "use_backend session if " in line)
+        path_rule = next(line for line in front.splitlines() if "acl personal path" in line)
         first = front.index("    http-request return status 200 content-type application/json")
         routes = front[first:].strip("\n").splitlines()
         front = front[:first]

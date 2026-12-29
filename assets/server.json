@@ -21,6 +21,15 @@
           "enabled": true,
           "server_name": "cloudflare-dns.com"
         }
+      },
+      {
+        "type": "https",
+        "tag": "reserve",
+        "server": "8.8.8.8",
+        "tls": {
+          "enabled": true,
+          "server_name": "dns.google"
+        }
       }
     ],
     "rules": [
@@ -86,6 +95,27 @@
         "remove_client_subnet": true
       },
       {
+        "match_response": "b",
+        "response_rcode": "NOERROR",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "match_response": "a",
+        "response_rcode": "NOERROR",
+        "action": "respond"
+      },
+      {
+        "match_response": "a",
+        "response_rcode": "NXDOMAIN",
+        "action": "respond"
+      },
+      {
+        "match_response": "b",
+        "response_rcode": "NXDOMAIN",
+        "action": "respond"
+      },
+      {
         "domain_suffix": [
           "openai.com",
           "chatgpt.com",
@@ -106,25 +136,27 @@
           "pytorch.org",
           "pythonhosted.org"
         ],
-        "match_response": "b",
-        "response_rcode": "NOERROR",
-        "action": "respond",
-        "race": true
+        "invert": true,
+        "action": "evaluate",
+        "server": "secondary",
+        "tag": "c",
+        "timeout": "850ms",
+        "remove_client_subnet": true
       },
       {
-        "match_response": "a",
+        "match_response": "c",
         "response_rcode": "NOERROR",
         "action": "respond"
       },
       {
-        "match_response": "a",
+        "match_response": "c",
         "response_rcode": "NXDOMAIN",
         "action": "respond"
       },
       {
         "action": "route",
-        "server": "secondary",
-        "timeout": "2s",
+        "server": "reserve",
+        "timeout": "1800ms",
         "remove_client_subnet": true
       }
     ],
@@ -177,6 +209,17 @@
           "name": "user",
           "password": "@AT@"
         }
+      ],
+      "padding_scheme": [
+        "stop=8",
+        "0=12-49",
+        "1=100-400",
+        "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
+        "3=500-1000",
+        "4=500-1000",
+        "5=500-1000",
+        "6=500-1000",
+        "7=500-1000"
       ]
     }
   ],

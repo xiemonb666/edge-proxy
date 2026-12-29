@@ -65,7 +65,8 @@ class PrivacyTests(unittest.TestCase):
                 profile = yaml.safe_load(self.files[prefix + name])
                 self.assertFalse(profile["allow-lan"])
                 self.assertEqual(profile["bind-address"], "127.0.0.1")
-                for node in profile["proxies"]:
+                lanes = [n for p in profile["proxy-providers"].values() for n in p["payload"]]
+                for node in profile["proxies"] + lanes:
                     self.assertFalse(node["skip-cert-verify"])
                     self.assertEqual(node["sni"], self.cfg["domain"])
                     key = "HY" if node["type"] == "hysteria2" else "AT"

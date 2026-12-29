@@ -1,0 +1,151 @@
+"""Check TLS through the locally selected, running Verge profile. Never edits settings."""
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import hashlib
+import http.client
+from pathlib import Path
+import shutil
+import ssl
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+CHECK = HERE.parent / 'edge-proxy' / 'src' / 'sitecheck.py'
+
+# Fixed names from OpenAI's published network checklist. Only TLS handshakes.
+ADDITIONAL = ('o207216.ingest.sentry.io', 'o33249.ingest.sentry.io',
+              'rum.browser-intake-datadoghq.com')
+# https://support.apple.com/en-us/121672 — label only, after normal TLS verification.
+G2 = 'cb3ccbb76031e5e0138f8dd39a23f9de47ffc35e43c1144cea27d46a5ab1cb5f'
+
+
+def require_proxy(port, ctx):
+    # None selects a direct connection in sitecheck.check. Never allow that here.
+    if (type(port) is not int or not 1 <= port <= 65535
+            or ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname):
+        raise ValueError('Invalid diagnostic scope')
+
+
+def invalid(code):
+    return '证书校验失败' + (f'，代码 {code}' if type(code) is int else '')
+
+
+def extra(host, port, ctx):
+    require_proxy(port, ctx)
+    if host not in ADDITIONAL:
+        raise ValueError('Invalid diagnostic scope')
+    connection = http.client.HTTPSConnection('127.0.0.1', port, context=ctx, timeout=5)
+    try:
+        connection.set_tunnel(host, 443)
+        connection.connect()
+        # Some Python versions verify the connection without exposing its chain.
+        try:
+            chain = connection.sock.get_verified_chain()
+        except (AttributeError, NotImplementedError):
+            chain = None
+        if not chain:
+            return True, '通过  无法读取链末端'
+        fingerprint = hashlib.sha256(chain[-1]).hexdigest()
+        if fingerprint == G2:
+            return True, '通过  G2 指纹匹配'
+        return True, '通过  其他信任路径'
+    except ssl.SSLCertVerificationError as e:
+        return False, invalid(getattr(e, 'verify_code', None))
+    except ssl.SSLError:
+        return False, '握手失败'
+    except (OSError, http.client.HTTPException):
+        return False, '连接失败'
+    finally:
+        connection.close()
+
+
+def service_note(row):
+    status = row['status']
+    if status == 'invalid':
+        return invalid(row.get('verify_code'))
+    if status == 'handshake':
+        return '握手失败'
+    if status != 'valid':
+        return '连接失败'
+    # A private issuer name could identify an organization in a screenshot.
+    return f"通过  {row['elapsed_ms']:>5} ms  {row['tls']}  {row['sha256'][:12]}"
+
+
+def report(sitecheck, port, ctx):
+    require_proxy(port, ctx)
+    hosts = sitecheck.ENDPOINTS
+    narrow = shutil.get_terminal_size().columns < 64
+    gap = '\n  ' if narrow else '  '
+    started = time.monotonic()
+    stamp = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+    print(f'本机  {stamp}  /  Verge 当前规则')
+    print('只做 TLS 握手，无需账号，不读取聊天内容。')
+    print('服务域名' + ('' if narrow else ' ' * 12) + gap
+          + '结果    耗时      协议     SHA-256 前缀', flush=True)
+    services = auxiliary = 0
+    # A single, read-only TLS context and a bounded pool for both groups.
+    # Keep output stable for comparing runs even if connections finish out of order.
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        primary = [pool.submit(sitecheck.check, h, port, ctx) for h in hosts]
+        other = [pool.submit(extra, h, port, ctx) for h in ADDITIONAL]
+        for host, job in zip(hosts, primary):
+            row = job.result()
+            services += row['status'] == 'valid'
+            print(host.ljust(0 if narrow else 20) + gap + service_note(row), flush=True)
+        print('辅助域名' + ('' if narrow else ' ' * 25) + gap
+              + '结果  本机验证链末端', flush=True)
+        for host, job in zip(ADDITIONAL, other):
+            verified, note = job.result()
+            auxiliary += verified
+            print(host.ljust(0 if narrow else 33) + gap + note, flush=True)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    elapsed = time.monotonic() - started
+    print(f'本机通过数  服务 {services}/{len(hosts)}  辅助 {auxiliary}/{len(ADDITIONAL)}'
+          f'  共 {elapsed:.1f} 秒')
+    ok = services == len(hosts) and auxiliary == len(ADDITIONAL)
+    if not ok:
+        if services == len(hosts):
+            print('仅辅助项未通过，无法据此判断登录或聊天是否受影响。')
+        print('请核对设备时间和 Verge 命中规则。')
+        print('连接或握手失败时，无法判断证书是否有效。')
+    print('管理面板依次按 4、T 可对照服务器出口的服务项。')
+    print('\niPad 告警中的 DigiCert Global Root G2 是根证书名。')
+    print('即使辅助项匹配 G2 指纹，也无法确定告警域名或原因。')
+    print('本机无法还原 iPad 当时的连接和 App 校验结果。')
+    print('遇到告警请暂停登录，勿输入密码、跳过验证或安装陌生证书。')
+    print('仅记录时间、域名和命中规则。隐藏账号、订阅及二维码。')
+    return ok
+
+
+def main():
+    if sys.argv[1:] not in ([], ['--check']):
+        sys.exit('请直接双击使用。')
+    if (hashlib.sha256(CHECK.read_bytes()).hexdigest() != '@@SITES@@'
+        or hashlib.sha256((HERE / 'hf.py').read_bytes()).hexdigest() != '@@HF@@'):
+        sys.exit('随包脚本校验失败，已停止。请从可信来源恢复完整工具包。')
+    sys.path[:0] = [str(HERE), str(CHECK.parent)]
+    import hf
+    import sitecheck
+    try:
+        port = hf.local_port()
+    except hf.Notice:
+        sys.exit('未确认本机代理。请检查 Verge 内核、随包配置、规则模式和混合端口。')
+    ctx = sitecheck.context()
+    if sys.argv[1:] == ['--check']:
+        require_proxy(port, ctx)
+        print('PASS local port, certificate verifier, no external queries')
+        return
+    if not report(sitecheck, port, ctx):
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit('检查已取消。')
+    except Exception:
+        sys.exit('检查未完成。请核对随包脚本、Clash Verge 当前规则和本机时间。')

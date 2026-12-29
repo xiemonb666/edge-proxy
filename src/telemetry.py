@@ -15,22 +15,35 @@ from firewall import valid_device
 
 SB = Path("/etc/sing-box/config.json")
 UNITS = ("edge-meter", "sing-box", "edge-tls", "haproxy", "vnstat")
-ACCOUNT = re.compile(r"account-([a-z0-9][a-z0-9_-]{0,23})")
+ALIAS = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
+ACCOUNT = re.compile(r"account-(" + ALIAS.pattern + ")")
+MAX_RESPONSE = 4 * 1024 * 1024
 
 
 def totals(raw):
+    if not isinstance(raw, dict) or "connections" not in raw:
+        raise ValueError("Invalid connection list")
+    entries = raw["connections"]
+    if entries is not None and not isinstance(entries, list):
+        raise ValueError("Invalid connection list")
     counts = collections.Counter()
     per = {}
-    for item in raw.get("connections") or ():
-        typ = item.get("metadata", {}).get("type", "").split("/", 1)[0].lower()
+    for item in entries or ():
+        meta = item.get("metadata") if isinstance(item, dict) else None
+        if not isinstance(meta, dict) or not isinstance(meta.get("type"), str):
+            raise ValueError("Invalid connection metadata")
+        typ = meta["type"].split("/", 1)[0].lower()
         if typ not in ("hysteria2", "anytls"):
             continue
+        chains = item.get("chains")
         key = None
-        for tag in item.get("chains") or []:
-            found = ACCOUNT.fullmatch(tag)
+        for tag in chains if isinstance(chains, list) else ():
+            found = ACCOUNT.fullmatch(tag) if isinstance(tag, str) else None
             if found:
+                if key is not None and key != found.group(1):
+                    key = None  # Conflicting tags do not identify an account.
+                    break
                 key = found.group(1)
-                break
         if key is None:
             # A missing attribution must never become a made-up device.
             counts["unknown"] += 1
@@ -49,26 +62,49 @@ def sessions(path=SB):
     auth = load(path)["experimental"]["clash_api"]
     if auth["external_controller"] != "127.0.0.1:16083":
         raise ValueError("Local-only controller expected")
+    secret = auth.get("secret")
+    if not isinstance(secret, str) or not re.fullmatch(r"[!-~]+", secret):
+        raise ValueError("Invalid local controller credential")
     c = http.client.HTTPConnection("127.0.0.1", 16083, timeout=0.55)
     try:
         c.request(
             "GET",
             "/connections",
-            headers={"Authorization": "Bearer " + auth["secret"], "Connection": "close"},
+            headers={"Authorization": "Bearer " + secret, "Connection": "close"},
         )
         r = c.getresponse()
         if r.status != 200:
             raise RuntimeError("Local statistics not available")
-        data = r.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
+        data = r.read(MAX_RESPONSE + 1)
+        if len(data) > MAX_RESPONSE:
             raise RuntimeError("Connection list too large")
         return totals(json.loads(data))
+    except (ValueError, http.client.HTTPException):
+        # The standalone health check prints the exception message too.
+        raise RuntimeError("Invalid local statistics response") from None
     finally:
         c.close()
 
 
 def nic(dev):
     d = Path("/sys/class/net") / valid_device(dev) / "statistics"
+    # Each sysfs read requests the full stats structure. Read both directions
+    # together, preserving the old rx_dropped field (procfs adds missed errors).
+    try:
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+            name, _, stats = line.rpartition(":")
+            if name.strip() == dev:
+                fields = stats.split()
+                return dict(
+                    tx_bytes=int(fields[8]),
+                    rx_bytes=int(fields[0]),
+                    tx_dropped=int(fields[11]),
+                    rx_dropped=int((d / "rx_dropped").read_text()) if int(fields[3]) else 0,
+                    tx_errors=int(fields[10]),
+                    rx_errors=int(fields[2]),
+                )
+    except (OSError, ValueError, IndexError):
+        pass
     return {
         name: int((d / name).read_text())
         for name in ("tx_bytes", "rx_bytes", "tx_dropped", "rx_dropped", "tx_errors", "rx_errors")
@@ -76,7 +112,8 @@ def nic(dev):
 
 
 def load_cpu():
-    numbers = [int(s) for s in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+    with Path("/proc/stat").open(encoding="ascii") as stat:
+        numbers = [int(s) for s in stat.readline().split()[1:9]]
     return sum(numbers), numbers[3] + numbers[4]
 
 
@@ -101,7 +138,10 @@ def system():
 
 def unit_state():
     p = sp.run(["systemctl", "is-active", *UNITS], capture_output=True, text=True, timeout=3)
-    return dict(zip(UNITS, p.stdout.strip().splitlines()))
+    states = p.stdout.splitlines()
+    if len(states) != len(UNITS) or any(not re.fullmatch("[a-z-]+", s) for s in states):
+        raise RuntimeError("Incomplete service status")
+    return dict(zip(UNITS, states))
 
 
 def memory_current(name):
@@ -122,7 +162,10 @@ def ethtool(dev):
 
 def queue_state(dev):
     raw = sp.check_output(
-        ["tc", "-j", "-s", "qdisc", "show", "dev", valid_device(dev)], text=True, timeout=2
+        ["tc", "-j", "-s", "qdisc", "show", "dev", valid_device(dev)],
+        text=True,
+        timeout=2,
+        stderr=sp.DEVNULL,
     )
     entries = json.loads(raw)
     root = next((q for q in entries if q.get("root")), {})
@@ -135,6 +178,39 @@ def queue_state(dev):
     )
 
 
+def read_usage():
+    import meter
+
+    # Keep the live kernel counters. The periodically published file may
+    # represent several panel refreshes, which would distort the rate.
+    record = load(meter.LEDGER)
+    meter.validate_record(record)
+    if any(record.get(k) for k in ("pending", "sealing", "sealed")) or any(
+        record["caps"][k] <= 0 for k in meter.KEYS
+    ):
+        raise ValueError("Inactive accounting checkpoint")
+    used = meter.counters()
+    if record["month"] != meter.month():
+        raise ValueError("Accounting period changing")
+    data = meter.publish(used, record, False)
+    data["caps"] = {key: data["caps"][key] for key in meter.KEYS}
+    return data
+
+
+def roster():
+    try:
+        members = load(ETC / "devices.json")
+    except FileNotFoundError:
+        return ["owner"]
+    if (
+        not isinstance(members, dict)
+        or len(members) > 64
+        or any(not ALIAS.fullmatch(name) or name in ("owner", "user") for name in members)
+    ):
+        raise ValueError("Invalid device registry")
+    return ["owner", *sorted(members)]
+
+
 class Sample:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -142,42 +218,53 @@ class Sample:
         self.last = {}
         self.times = {}
         self.cached = {}
+        self.retry = {}
         self.recent = {}
 
     def refresh(self, now, force=False):
+        if self.last and now < self.last["time"]:
+            self.last.clear()
+            self.times.clear()
+            self.cached.clear()
+            self.retry.clear()
+            self.recent.clear()
         warnings = []
         report = {}
+        started = time.monotonic()
+        sampled_at = int(time.time())
 
         def query(name, method, ttl=0):
-            if force or now - self.times.get(name, -1e9) >= ttl:
+            delay = self.retry.get(name, ttl)
+            if force or name not in self.times or now - self.times[name] >= delay:
+                self.times[name] = now
                 try:
-                    self.cached[name] = method()
-                    self.times[name] = now
+                    value = method()
                 except Exception:
-                    # Do not print exceptions that may contain private configuration.
-                    warnings.append(name)
+                    # Never present stale data as current or retain exception
+                    # text. Retry transient failures quickly, cap repeated work.
                     self.cached.pop(name, None)
-                    self.times.pop(name, None)
+                    self.times[name] = now + (time.monotonic() - started)
+                    self.retry[name] = min(4, self.retry.get(name, 0.25) * 2)
+                else:
+                    self.retry.pop(name, None)
+                    if ttl:
+                        self.cached[name] = value
+                    report[name] = value
+                    return value
+            if name in self.retry:
+                warnings.append(name)
             report[name] = self.cached.get(name)
             return report[name]
-
-        def read_usage():
-            import meter
-
-            record = load(meter.LEDGER)
-            return meter.publish(meter.counters(), record, False)
-
-        def roster():
-            p = ETC / "devices.json"
-            return ["owner"] + sorted(load(p) if p.is_file() else {})
 
         def service_memory():
             return {k: memory_current(k) for k in UNITS}
 
-        active = query("sessions", sessions)
+        # Sample counters together before potentially slow controller and
+        # service checks so that their latency does not bias the next delta.
         current = query("usage", read_usage)
         iface = query("nic", lambda: nic(self.dev))
         cpu = query("cpu", load_cpu)
+        active = query("sessions", sessions)
         query("system", system)
         query("units", unit_state, 6)
         query("service_memory", service_memory, 2)
@@ -186,38 +273,46 @@ class Sample:
         query("queue", lambda: queue_state(self.dev), 6)
         query("ena", lambda: ethtool(self.dev), 15)
         query("distribution", lambda: (ETC / "distribution.json").is_file(), 4)
+        known = set(report["roster"] or ["owner"])
         if active is not None:
-            for name in active["accounts"]:
+            # A controller may still report a revoked identity during reload.
+            # Keep protocol counts intact without exposing unknown aliases.
+            accounts = {k: v for k, v in active["accounts"].items() if k in known}
+            unknown = (
+                active["anytls"]
+                + active["hysteria2"]
+                - sum(v["anytls"] + v["hysteria2"] for v in accounts.values())
+            )
+            report["sessions"] = dict(active, accounts=accounts, unknown=unknown)
+            for name in accounts:
                 self.recent[name] = now
-        self.recent = {
-            name: t
-            for name, t in self.recent.items()
-            if now - t < 60 and name in (report["roster"] or ())
-        }
+        self.recent = {name: t for name, t in self.recent.items() if now - t < 60 and name in known}
         report["recent_seconds"] = {name: int(now - t) for name, t in self.recent.items()}
-        rates = {}
         elapsed = now - self.last.get("time", now)
 
-        def delta(group, raw, key):
+        def deltas(group, raw, keys):
             prior = self.last.get(group)
-            if elapsed < 0.15 or raw is None or prior is None or raw[key] < prior[key]:
-                return None
-            return round((raw[key] - prior[key]) / elapsed, 1)
+            missing = dict.fromkeys(keys)
+            if elapsed < 0.15 or raw is None or prior is None:
+                return missing
+            if group == "usage" and any(raw[k] != prior[k] for k in ("month", "phase")):
+                return missing
+            if any(raw[k] < prior[k] for k in keys):
+                return missing
+            return {k: round((raw[k] - prior[k]) / elapsed, 1) for k in keys}
 
-        for k in ("rx_bytes", "tx_bytes"):
-            rates[k] = delta("nic", iface, k)
-        for k in ("up", "down"):
-            rates[k] = delta("usage", current, k)
+        rates = deltas("nic", iface, ("rx_bytes", "tx_bytes"))
+        rates.update(deltas("usage", current, ("up", "down")))
         pcpu = self.last.get("cpu")
         report.pop("cpu")
         report["cpu_percent"] = None
-        if pcpu and cpu and cpu[0] > pcpu[0]:
-            report["cpu_percent"] = round(
-                max(0, min(100, 100 * (1 - (cpu[1] - pcpu[1]) / (cpu[0] - pcpu[0])))), 1
-            )
+        if pcpu and cpu and elapsed >= 0.15:
+            total, idle = cpu[0] - pcpu[0], cpu[1] - pcpu[1]
+            if total > 0 and 0 <= idle <= total:
+                report["cpu_percent"] = round(100 * (1 - idle / total), 1)
         if not self.last or elapsed >= 0.15 or force:
             self.last = {"time": now, "cpu": cpu, "usage": current, "nic": iface}
         report.update(
-            rates_Bps=rates, interface=self.dev, unavailable=warnings, sampled_at=int(time.time())
+            rates_Bps=rates, interface=self.dev, unavailable=warnings, sampled_at=sampled_at
         )
         return report
