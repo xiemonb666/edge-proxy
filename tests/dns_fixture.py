@@ -85,6 +85,8 @@ def requests(private):
         targets[name] = targets["s1." + name] = {"gateway"}
     for name in ("unlisted-shop.cn", "baidu.com", "www.bilibili.com"):
         targets[name] = {"region"}
+    for name in ("download.visualstudio.microsoft.com", "vscode.download.prss.microsoft.com"):
+        targets[name] = targets["s1." + name] = {"region"}
     targets["www.google.com"] = {"gateway"}
     targets["no-entry.example.net"] = {"gateway"} if private else {"region"}
     targets["no-answer.example.net"] = {"gateway"} if private else {"region", "gateway"}

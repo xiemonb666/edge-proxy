@@ -47,6 +47,7 @@ work/
 outputs/
 edge-proxy-install.sh
 SHA256SUMS
+!/qos/SHA256SUMS
 distribution.json
 measurements.json
 native*.json

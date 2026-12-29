@@ -1,157 +1,134 @@
 # Edge Proxy
 
-[English](README.en.md) · [GitHub Releases](https://github.com/xiemonb666/edge-proxy/releases) · [隐私边界](docs/privacy.md) · [参与开发](CONTRIBUTING.md)
+**在一台 Ubuntu 服务器上管理多台设备的连接、分流和流量额度。**
 
-一个面向个人和小团队的双栈网关。Hysteria 2 走 UDP 443，AnyTLS 走 TCP 443。访客可以打开一个显示 UTC 与本地时间的示例页。管理员通过 SSH 运行 `sudo proxyctl`，查看实时流量、在线身份、证书和系统状态。
+[English](README.en.md) · [快速安装](#快速安装) · [导入订阅](#导入订阅) · [性能实测](#性能实测) · [升级与恢复](docs/operations.md#升级与刷新)
 
-**适合独立的 Ubuntu Server 24.04 主机**，支持 amd64 和 arm64。已在 amd64 上验证，arm64 安装路径尚未实机验证。服务端转发由 sing-box、HAProxy 和 Go TLS 服务完成，内核执行流量限制和队列调度。Python 用于安装、管理、计数维护和可选客户端工具。
+[![Ubuntu Server 24.04](https://img.shields.io/badge/Ubuntu_Server-24.04-E95420?style=flat-square)](docs/operations.md)
+[![IPv4 and IPv6](https://img.shields.io/badge/Network-IPv4_%2B_IPv6-167D9B?style=flat-square)](docs/architecture.md)
+[![Edge Flow v1.8.0](https://img.shields.io/badge/Edge_Flow-v1.8.0-13795B?style=flat-square)](qos/README.md)
+[![License details](https://img.shields.io/badge/License-MIT_%C2%B7_GPL--2.0--only-475569?style=flat-square)](#许可)
 
-[快速安装](#快速安装) · [面板与设备](#面板与设备) · [客户端选择](#客户端选择) · [网络与缓存](docs/architecture.md) · [测试结果](docs/validation.md) · [安全与恢复](SECURITY.md)
+Edge Proxy 为个人和小团队生成可直接导入的 Mihomo 和 sing-box 配置。客户端按域名与 IP 决定哪些连接直连，哪些经网关转发。服务器通过 SSH 管理，无需对公网开放管理面板。
 
-## v1.4.0 使用要点
+例如，浏览 GitHub 仓库时，页面和 API 使用日常线路。下载发行附件时，跳转到专用分发主机的新连接自动进入下载池。**v1.8 新增可选的 [Edge Flow](qos/README.md)**，让服务器在持续下载与短请求同时出现时，按实际回包安排发送顺序。
 
-- 交互和下载各自检测当前路径，健康检查在后台进行。Mihomo 默认优先使用 Hysteria 2，UDP 不通时回退至共享的 AnyTLS 备用组。切换会有检测时间，已有请求可能需要重试。详见[路径和健康检查](docs/architecture.md#选择线路和健康检查)。
-- 升级后刷新原订阅。默认保留 `Download → Adaptive transfer`，完整版在 `Transfer mode` 选择 `On demand`。以前手选 `Fast transfer` 的用户可将 `Transfer mode` 改为 `Parallel`。轻量版只用一个下载池，无需切换。原生 sing-box 选项保持不变。
-- 规则模式会把已识别的下载、软件分发和视频内容连接分到[下载池](docs/clients.md#下载模式)。登录、聊天和推理使用日常组。浏览器和普通下载器无需插件，单条 HTTPS 请求保持完整。
-- 完整版轮流选用两种地址族的首选通道。内置地址保留 IPv4 回退。境内直连同时使用域名与 IP 规则，未收录的普通域名也可按解析结果判断。
-- 安装器根据 CPU、内存、cgroup 限制和发送队列数计算并行度与缓冲区。路径带宽未知时，保留协议自适应。有持续下载实测数据时，可为独立主机单独设置[发送队列和下载通道](docs/architecture.md#网络调度和资源预算)。
-- 可选的下载工具让空闲线程接手持续落后的未读区间，交付前核对 SHA-256。[Windows 控制台](windows/portable/README.md)缩小了重绘区域，保留八个入口。管理操作通过 SSH 完成。
-- 现代订阅保留证书校验、TLS 1.3 和 ECH。公网域名、IP、包长和通信时间仍可观察。详见[保护范围](docs/privacy.md)。
-- 使用完整配置可保留自动分组和地理规则。仅导入 URI 的客户端需自行配置分流。升级会保留设备身份和当前流量账本。
+[![SSH 总览示例，显示两个在线身份、客户端与网卡月度用量、实时速率、服务和证书健康状态](docs/images/dashboard.png)](docs/operations.md#面板与设备)
+
+*上图由管理面板使用模拟数据渲染。按 `2` 查看设备，`3` 查看网络，`4` 维护证书和服务。*
 
 ## 快速安装
 
-1. 准备一台独立服务器和可直接指向它的域名。A 记录填公网 IPv4。如果配置 AAAA，确保地址在这台机器上且公网 IPv6 可用。支持只有 A 记录的服务器。
-2. 在云防火墙保留 SSH，放行 TCP 443 和 UDP 443。使用自动证书时还需 TCP 80。对使用的 IPv4 和 IPv6 分别检查。端口 80 供 [Let's Encrypt HTTP-01 验证](https://letsencrypt.org/docs/challenge-types/) 使用。
-3. 建议先做云快照并保留控制台入口。安装器管理本机入站策略、内核网络参数、流量表、服务和证书。其他公网入站服务可能被拦截。避免在已有面板、Docker 网关、负载均衡器或共享 Web 主机上运行。
-4. 选择下面一种方式，在服务器里执行。向导会询问域名、证书账户邮箱及订阅协议。确认后才会申请证书。域名不需要带 `https://` 或路径。
+> [!WARNING]
+> 请使用**独立的 Ubuntu Server 24.04 主机**。安装器会接管入站防火墙、调整内核网络参数并安装系统服务。先保存快照并确认可通过云控制台恢复。已有网关请看[升级步骤](docs/operations.md#升级与刷新)。
 
-### 从 GitHub 安装 v1.4.0
+| 准备项 | 要求 |
+| --- | --- |
+| 主机 | systemd、Git、管理员权限。已验证 amd64，arm64 提供安装路径，尚未实机验证 |
+| 域名 | A 记录指向主机的公网 IPv4。IPv6 可用时再添加指向同一台主机的 AAAA |
+| 入站 | 保留 SSH。为 Hysteria 2 开放 UDP 443，为 AnyTLS 和订阅开放 TCP 443。自动签发和续期还需 TCP 80 |
 
-安装器将下载经过 SHA-256 校验的 Go 1.27.5，在临时目录编译本机 TLS 进程。源码只依赖 Go 标准库。安装期间需要访问 Go 官方下载站和 GitHub。
-
-以下命令下载固定版本，校验 SHA-256，随后启动交互向导。只在准备好的独立服务器上使用。运行前应审查脚本来源。同一仓库提供的散列可验证文件一致性，无法独立证明发布者身份。
-
-```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.4.0/edge-proxy-install.sh' -o "$f"; echo '575fbdac5f0952a8829316e55314d08615aba098d8e84ce47c5b1368542dfaac  '"$f" | sha256sum -c -; sudo bash "$f")
-```
-
-[下载安装器](https://github.com/xiemonb666/edge-proxy/releases/download/v1.4.0/edge-proxy-install.sh) · [下载校验清单](https://github.com/xiemonb666/edge-proxy/releases/download/v1.4.0/SHA256SUMS)
-
-仓库不提供可直接使用的订阅和演示服务器。安装后在自己的服务器运行 `sudo proxyctl`，按 L 获取订阅。网站为通用示例，未内置生产环境的域名或凭据。
-
-### 已有网关提供的 curl 命令
-
-若管理的另一台网关已开启安装器分发，在原网关运行 `sudo proxyctl installer verified`，或在面板按 **4 → I**。将输出的整行命令复制到新主机。它先下载入口脚本并校验 SHA-256，随后以管理员权限运行。直接执行 `sudo proxyctl installer` 也会附带校验。仅在信任 HTTPS 下载入口时考虑使用 `sudo proxyctl installer url` 返回的短命令。
-
-新安装默认关闭自有网关分发。需要该功能时，执行下面两条命令。
+在服务器上获取当前 `main` 分支源码。需要固定版本时，先核对准备部署的提交，再以管理员权限运行安装器。
 
 ```bash
-sudo proxyctl installer enable
-sudo proxyctl installer verified
+git clone --depth 1 https://github.com/xiemonb666/edge-proxy.git
+cd edge-proxy
+git log -1 --oneline
+bash install.sh --help
 ```
 
-安装地址与个人订阅彼此独立。分发包由固定的源码清单构建，包含安装器、服务端、面板和模板。接收方的密钥在自己的主机生成。执行 `sudo proxyctl installer rotate` 更换安装地址，或执行 `sudo proxyctl installer disable` 关闭分发。升级和轮换后重新获取命令。分发会占用原机的少量公网流量。
-
-### 单文件安装
-
-将发布包中的 `edge-proxy-install.sh` 传到服务器，核对发布者提供的 SHA-256 后运行。
-
-```bash
-sudo bash edge-proxy-install.sh
-```
-
-单文件内含服务端源码。系统包、固定版本的协议内核和证书申请仍需要外网。脚本先校验内嵌压缩包，再解包。外层文件的可信度取决于取得它的渠道。
-
-### 从源码安装
-
-在解压后的项目根目录执行。
+确认安装范围后，按向导输入域名和证书邮箱，阅读并确认签发条款。默认由 Certbot 处理续期。
 
 ```bash
 sudo bash install.sh
-```
-
-也可以显式传入参数。第二条命令用于自行管理证书的场景。两个示例任选其一。
-
-```bash
-sudo bash install.sh edge.example.org --email admin@example.org --agree-tos
-sudo bash install.sh edge.example.org --cert-chain /path/fullchain.pem --cert-key /path/privkey.pem
-```
-
-`--agree-tos` 表示你已阅读并同意 [证书订阅协议](https://letsencrypt.org/repository/)。使用自有证书时需要可读、未加密、匹配的完整证书链和密钥，签发机构需受系统信任。将 `sudo proxyctl cert` 纳入原签发工具的成功续期钩子。
-
-| 初次安装参数 | 默认值或用途 |
-| --- | --- |
-| `--ipv4`、`--ipv6` | 从域名解析 IPv4，探测默认接口上的全局 IPv6。IPv6 出站不可用时可显式传入 `--ipv6 ''` |
-| `--interface` | 默认 IPv4 出口网卡。两种 IP 需共用此出口，才能完整统计网卡总量 |
-| `--ssh-port` | 追加要保留的 SSH 端口，可重复传入。程序也会探测 sshd 和当前 SSH 连接 |
-| `--label` | 节点标签，默认为 Gateway |
-| `--lanes`、`--lane-mbps` | 生成 2 至 10 条通道，默认按资源估算。第二项用于手动 `Parallel` 及原生 sing-box 的 `Fast transfer`，每条默认声明 153 Mbps |
-| `--queue-mbps` | 可选的整机出口速率，默认关闭。仅在已测得持续带宽的独立主机上启用 |
-| `--pool-lanes`、`--pool-mbps` | 成对设置完整版自动池的会话数和每条目标速率。默认均为零，由传输协议调速 |
-| `--cap-gb`、`--wire-gb` | 每月共享客户端上限 800 GB，公网接口保护值 1,800 GB。均按十进制计量 |
-
-安装完成后用 `sudo proxyctl check` 检查。仅需重建已安装版本的订阅时可用 `sudo proxyctl refresh`。此命令不会下载新版本，检测到活动 TCP 连接或者基础配置变化会中止。新版本在原机运行 `sudo bash install.sh` 即可就地更新。更新沿用现有设置和凭据，保留本月账本，期间服务会短暂重连。不要删除计量文件来修改限额。需要改变当月上限时先阅读[安全说明](SECURITY.md)。
-
-若常有后台 TCP 连接，管理员可选择 `sudo proxyctl refresh --drain`。程序在写入前和重载前分别连续取样 5 秒，每次要求接口每秒收发合计不超过 64 KiB、TCP 队列合计不超过 32 KiB。超过阈值会退出。重载后的新连接进入新进程，旧进程最多保留 10 分钟。长时间会话仍可能需要重连，请避开通话、交互终端和重要传输。该模式需要管理员明确指定。
-
-## 面板与设备
-
-```bash
+sudo proxyctl check
 sudo proxyctl
 ```
 
-推荐使用 UTF-8 终端，窗口至少 80 列、24 行。面板默认每秒采样一次，按 Q 退出。直接运行 `sudo proxyctl stats` 可打印单次快照，`sudo proxyctl stats --json` 提供结构化汇总。地址、访问域名、密码和订阅令牌不会出现在该汇总中。
+基础安装到这里就可以使用。已有证书、非标准 SSH 端口和单文件安装等场景见[安装与维护手册](docs/operations.md)。[发布包](https://github.com/xiemonb666/edge-proxy/releases)按各自标签提供，单文件安装器仅包含基础网关。
 
-| 按键 | 功能 |
+## 导入订阅
+
+在服务器终端按需执行**一条**命令。将输出的链接粘贴到客户端的远程配置页，选中配置并启用规则模式。
+
+| 使用场景 | 获取链接 |
 | --- | --- |
-| 1 | 查看客户端与网卡用量、速率趋势、连接和资源 |
-| 2、↑、↓ | 选择设备别名，查看 Hysteria 2 与 AnyTLS 的当前应用连接 |
-| 设备页的 A、L、X | 创建设备、查看所选订阅、撤销设备。主身份为 owner |
-| 3 | 查看网卡收发、队列丢包、ENA 限制计数和最近一个采样周期的增量、宿主机资源和服务内存 |
-| 4 | 查看证书有效期、同步状态、续期程序和安装包分发 |
-| 维护页的 T、P | 核验公共服务的 TLS 证书、在空闲时刷新订阅文件 |
-| 维护页的 U、F、B | 触发到期检查、重新加载证书、重启两种协议 |
-| 维护页的 I、D、G、K | 查看校验安装命令、切换分发、更换安装地址、轮换全部凭据 |
-| L、C、R、Q | 查看订阅、检查服务、刷新、退出。变更类操作有二次确认 |
+| Clash Verge Rev、Clash Mi 或其他现代 Mihomo 客户端 | `sudo proxyctl link clash` |
+| 手机、平板等希望减少常驻通道的设备 | `sudo proxyctl link lite` |
+| 未分类域名优先经网关解析 | `sudo proxyctl link private` 或 `sudo proxyctl link private-lite` |
+| 支持 sing-box 1.14 的 TUN 客户端 | `sudo proxyctl link singbox` |
+| Linux 或桌面应用使用本地 HTTP/SOCKS 端口 | `sudo proxyctl link mixed` |
 
-**在线身份按正在转发的独立凭据计算。** 一套凭据在三台设备使用时只显示一个身份。空闲终端可能仍有底层会话，未必有应用连接。最近 60 秒状态只在打开面板时采样。所有设备共享同一个月度总额。
+> [!IMPORTANT]
+> **订阅链接等同于密码。** 请勿发到公开 Issue、截图或在线转换服务。需要独立撤销权限时，为每台设备[单独签发链接](docs/clients.md#取得设备订阅)。新增和撤销身份可能导致连接重建。
 
-将订阅分给朋友前，建议创建独立身份。每个身份都拥有独立的订阅令牌和两套协议密码。当前实现支持主身份和至多 64 个附加身份，性能取决于实际网络和实例资源。
+Mihomo 日常组保持 `Auto`，下载组选 `Adaptive transfer`。完整版的 `Transfer mode` 默认选 `On demand`。轻量版直接使用两条自适应通道。仅导入单个节点会丢失订阅内的分流和回退规则。
 
-```bash
-sudo proxyctl device add phone
-sudo proxyctl device link phone
-sudo proxyctl device list
-sudo proxyctl device revoke phone
-```
+## 流量如何分配
 
-## 客户端选择
+| 场景 | 处理方式 |
+| --- | --- |
+| 局域网与境内站点 | 客户端优先匹配本地和境内规则。未收录的普通域名还可按解析后的 IPv4 或 IPv6 判断直连 |
+| 聊天、语音、评论、图片和普通视频 | 需要网关时复用日常线路。登录和认证主机有优先保护规则 |
+| 模型、数据集、软件包和发行附件 | 命中专用分发主机的新连接进入下载池，多个连接可以分配到不同通道 |
+| UDP 不可用 | Mihomo 在后台检查首选线路和 AnyTLS 备用线路。切换需要检测时间，现有请求可能需要重试 |
 
-`sudo proxyctl link` 输出主订阅。优先在客户端使用「远程配置」或「导入订阅」。请勿把链接交给在线转换网站。需要强制选择格式时使用下表中的命令，也可以给 `device link phone` 追加相同的格式参数。
+完整版和轻量版支持 IPv4 单栈与双栈。双栈日常组每 17 秒更新候选排名，实际切换还受休眠、客户端覆写和连接复用影响。原生 sing-box 使用独立的选路逻辑。详见[规则顺序、DNS 与健康检查](docs/architecture.md)。
 
-| 客户端或用途 | 获取方式 | 行为 |
-| --- | --- | --- |
-| Clash Verge Rev、Clash Mi、现代 Mihomo、兼容的 Android 客户端 | `sudo proxyctl link clash` | 规则模式，自动选路，分开处理交互和并发下载 |
-| 内存或电量受限的设备 | `sudo proxyctl link lite` | 下载通道降到两条，使用自适应拥塞控制 |
-| 优先保护未分类域名的 DNS 查询 | `sudo proxyctl link private` 或 `sudo proxyctl link private-lite` | 分别对应完整或轻量版。未分类域名通过网关解析，部分国内 CDN 可能返回境外地址 |
-| 支持 sing-box 1.14 配置的手机或桌面应用 | `sudo proxyctl link singbox` | TUN 配置。启用后会改变设备路由，需要系统授权 |
-| Linux 或桌面本地代理 | `sudo proxyctl link mixed` | 仅监听 127.0.0.1 的 7890 端口 |
-| 只能导入节点的客户端 | `sudo proxyctl link uri` | Base64 节点集合。应用需自行提供分流与切换策略 |
+### 可选的服务端调度
 
-不同客户端的自动识别能力有差异。默认链接依据 User-Agent 返回 Mihomo、sing-box 或节点集合。旧版 Clash 内核可能缺少所需协议。首次获取地理规则库需要网络。若应用覆盖了模式、DNS、本机端口或订阅更新周期，以客户端当前设置为准。
+客户端在建连时选路。**Edge Flow 在传输时调度**，无需修改订阅或安装专用下载器。它观察网关到网站的 TCP 443 回包，仅在持续大流遇到另一条活跃的轻量或连续响应时，给大流安排短暂等待。未发生竞争的下载可以直接通过。
 
-## 构建与验证
+这一层不解密网站 HTTPS，不拆分同一条 HTTP/2 连接里的请求，也不调度网站侧 HTTP/3。单个下载连接不会因此变成多通道。
 
-原始代码使用 MIT 许可。sing-box、HAProxy、GeoIP 和 GeoSite 数据等依赖遵循各自的许可证。发布到个人仓库时无需上传任何实际配置。请在空目录输出单文件安装器，避免误覆盖已有发布包。
+先执行 `sudo proxyctl queue`。新装网关默认不设固定出口速率。只有已经按实测带宽配置项目托管的 TBF 与 FQ-CoDel 队列，并满足 TCX、IFB、FQ 等[扩展要求](qos/README.md)的主机，才适合从仓库根目录执行以下首次安装步骤。
 
 ```bash
-python3 -B src/release.py ../edge-proxy-install.sh
-python3 -m pip install -r requirements.txt
-bash test.sh
-sudo bash test.sh --kernel
+(
+  set -e
+  cd qos
+  sha256sum --strict --check SHA256SUMS
+  sudo python3 -IB manage.py check
+  sudo sh ./install.sh
+  sudo edge-flow
+)
 ```
 
-Python 客户端和测试推荐使用 3.12 虚拟环境。内核测试在装有项目服务器依赖的 Ubuntu 主机运行，借助独立网络命名空间验证路由、TLS、计量、错误凭据和多设备并发。测试会创建临时证书，退出即销毁。
+预检失败时保留原有网关。安装后，`sudo edge-flow json` 查看计数，`sudo edge-flow off` 停用并取消自启，`sudo edge-flow on` 恢复。基础网关的 `proxyctl perf` 只负责诊断。
 
-[测试报告](docs/validation.md)记录了有效结果、低速样本和未覆盖范围。[网络与缓存](docs/architecture.md)包含可选的 HTTPS 分段下载和后台直连校准用法。项目自有代码采用 [MIT 许可](LICENSE)，第三方软件、规则库和证书服务沿用各自的条款。
+## 性能实测
+
+同一网关、同一 WLAN，使用 Clash Mi 和 Verge 的 Windows 内核，交替开关调度器。六路下载同时请求图片、视频分段和小型上传。下表的 P95 表示约 95% 的请求在该时间内完成。
+
+| 指标 | 关闭 | 开启 |
+| --- | ---: | ---: |
+| 六路普通下载平均吞吐 | 625.9 Mbps | 655.6 Mbps |
+| 复用连接的图片 P95 | 200.4 ms | 127.6 ms |
+| 复用连接的视频分段 P95 | 341.5 ms | 197.7 ms |
+| 首张图片 P95 | 331.0 ms | 386.6 ms |
+| 单文件平均吞吐，另测两对 | 259.1 Mbps | 258.1 Mbps |
+
+五对并发测试里，复用连接的两项 P95 每对都下降，吞吐三对提高。首图 P95 有四对升高，单文件最后 10% 两对都更慢。结果仅描述本次网络与负载。[查看逐轮数据、计时方法和局限](docs/edge-flow-benchmarks.md)。
+
+## 日常维护
+
+| 想了解什么 | SSH 命令 |
+| --- | --- |
+| 本月用了多少流量、当前有哪些身份在线 | `sudo proxyctl` 或 `sudo proxyctl stats --json` |
+| 证书是否有效、自动续期是否运行 | `sudo proxyctl certificate` |
+| 下载时 CPU、出口积压和丢弃怎样变化 | `sudo proxyctl perf --sample 30` |
+| 当前出口速率和下载池配置 | `sudo proxyctl queue`、`sudo proxyctl pool` |
+
+默认所有身份共享每月 800 GB 客户端额度，整机公网口双向保护值为 1,800 GB，按 UTC 月结。网卡统计包含转发的两个方向及主机其他流量。请结合云厂商的计量规则设置上限。
+
+## 文档与贡献
+
+- [客户端指南](docs/clients.md) · [Windows 控制台](windows/portable/README.md) · [安装参数与升级](docs/operations.md)
+- [架构与路由规则](docs/architecture.md) · [Edge Flow 源码与自检](qos/README.md) · [历次验证](docs/validation.md)
+- [隐私边界](docs/privacy.md) · [安全报告与恢复](SECURITY.md) · [开发和测试](CONTRIBUTING.md)
+
+欢迎提交可复现的问题。请附上系统和客户端版本、网络类型、复现步骤与脱敏后的错误信息。涉及凭据或安全漏洞时，请遵循[安全报告流程](SECURITY.md#报告安全问题)。
+
+## 许可
+
+网关、管理工具和客户端代码使用 [MIT](LICENSE)。Edge Flow 内核程序 [flow.bpf.c](qos/flow.bpf.c) 及编译产物 `flow.o` 使用 [GPL-2.0-only](qos/COPYING.bpf)。第三方软件与规则数据遵循各自许可。

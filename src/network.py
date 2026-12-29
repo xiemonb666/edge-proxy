@@ -151,9 +151,17 @@ def _stock_or_managed(q, mtu):
         return False
     opts = q.get("options") or {}
     if q["kind"] == "pfifo_fast":
-        return True
+        return (opts.keys() <= {"bands", "priomap", "multiqueue"}
+                and opts.get("bands", 3) == 3 and not opts.get("multiqueue")
+                and ("priomap" not in opts or opts["priomap"] == [1, 2, 2, 2, 1, 2, 0, 0] + [1] * 8))
     if q["kind"] == "fq":
-        return (not {"maxrate", "defrate", "ce_threshold", "horizon_cap"}.intersection(opts)
+        return (opts.keys() <= {"pacing", "limit", "flow_limit", "buckets", "orphan_mask",
+                                "refill_delay", "horizon", "quantum", "initial_quantum",
+                                "low_rate_threshold", "timer_slack", "horizon_drop"}
+                # Ubuntu tc exposes the default drop flag as JSON null.
+                and opts.get("horizon_drop") is None
+                and opts.get("low_rate_threshold", 68750) == 68750
+                and opts.get("timer_slack", 10000) == 10000
                 and opts.get("pacing", True) and opts.get("limit", 10000) == 10000
                 and opts.get("flow_limit", 100) == 100
                 and opts.get("buckets", 1024) == 1024 and opts.get("orphan_mask", 1023) == 1023
@@ -164,19 +172,27 @@ def _stock_or_managed(q, mtu):
     if q["kind"] != "fq_codel":
         return False
     # Kernel CoDel time values may round down by a microsecond.
-    return (opts.get("target", 5000) in (4999, 5000)
+    return (opts.keys() <= {"target", "interval", "quantum", "limit", "flows", "ecn",
+                            "drop_batch", "memory_limit"}
+            and opts.get("target", 5000) in (4999, 5000)
             and opts.get("interval", 100000) in (99999, 100000)
             and opts.get("quantum", QUANTUM) in (mtu, mtu + 14, QUANTUM)
             and opts.get("limit", 10240) == 10240 and opts.get("flows", 1024) == 1024
             and opts.get("ecn", True) and opts.get("drop_batch", 64) == 64
-            and "ce_threshold" not in opts
             and (opts.get("memory_limit", 32 * MIB) == 32 * MIB
                  or opts.get("memory_limit") in QUEUE_LIMITS))
 
 
 def _queues(nic):
     rows = json.loads(sp.check_output(["tc", "-j", "-s", "qdisc", "show", "dev", nic], timeout=4))
-    root = next((q for q in rows if q.get("root")), {})
+    if not isinstance(rows, list) or any(
+            not isinstance(q, dict) or not q.get("kind")
+            or not isinstance(q.get("options", {}), dict) for q in rows):
+        raise ValueError("Invalid queue snapshot")
+    roots = [q for q in rows if q.get("root")]
+    if len(roots) > 1:
+        raise ValueError("Ambiguous transmit queue root")
+    root = roots[0] if roots else {}
     children = [q for q in rows if "parent" in q and q["kind"] not in {"clsact", "ingress"}]
     return root, children
 
@@ -206,8 +222,18 @@ def _ordinary(nic, root, children):
     if not root:
         return False
     if root.get("kind") == "mq":
-        return (root.get("handle") in {"0:", ":", "1:"} and bool(children)
-                and all(_stock_or_managed(c, mtu) for c in children))
+        handle = root.get("handle")
+        if handle not in {"0:", ":", "1:"} or root.get("options") or not children:
+            return False
+        # Only direct, distinct TX leaves are safe to replace by parent.
+        prefix = "1:" if handle == "1:" else "0?:"
+        slots = set()
+        for child in children:
+            match = re.fullmatch(prefix + r"([0-9a-fA-F]{1,4})", child.get("parent", ""))
+            if not match or not _stock_or_managed(child, mtu):
+                return False
+            slots.add(int(match[1], 16))
+        return 0 not in slots and len(slots) == len(children)
     return not children and _stock_or_managed(root, mtu)
 
 
@@ -228,7 +254,7 @@ def _check_filters(nic, children):
             parents.append(["parent", q["handle"]])
     for parent in parents:
         filters = sp.check_output(["tc", "-j", "filter", "show", "dev", nic, *parent], timeout=4)
-        if json.loads(filters):
+        if json.loads(filters) != []:
             raise RuntimeError("Preserving existing traffic classifiers")
 
 
@@ -294,57 +320,55 @@ def set_rate(cfg, mbps):
 
 def apply(cfg):
     rate = cfg.get("queue_mbps", 0)
-    if not rate:
-        return _fair_queues(cfg)
     try:
+        if not rate:
+            return _fair_queues(cfg)
         set_rate(cfg, rate)
-    except (ValueError, RuntimeError, OSError, sp.SubprocessError) as exc:
+    except (ValueError, RuntimeError, OSError, sp.SubprocessError, TypeError, KeyError, AttributeError) as exc:
         # A missing kernel module must not prevent quota recovery or boot.
         print(f"Shared transmit queue unavailable ({type(exc).__name__}). Check proxyctl queue.", file=sys.stderr)
 
 
 def _fair_queues(cfg):
     nic = valid_device(cfg["interface"])
-    mtu = _positive(_read("/sys/class/net/" + nic + "/mtu"), 1500)
-
-    def inspect():
-        queues = json.loads(sp.check_output(["tc", "-j", "qdisc", "show", "dev", nic]))
-        root = next((q for q in queues if q.get("root")), None)
-        leaves = [q for q in queues if "parent" in q and q["kind"] not in {"clsact", "ingress"}]
-        return root, leaves
-
-    root, children = inspect()
-    if not root:
-        return
-    if root["kind"] == "mq":
-        if (root.get("handle", "0:") not in {"0:", ":", "1:"}
-                or not children or not all(_stock_or_managed(q, mtu) for q in children)):
-            print("Preserving custom child queues")
-            return
-        # A kernel-created mq root may have a zero major number. That
-        # parent cannot reliably be addressed by tc on a fresh boot.
-        if root.get("handle", "0:") in {"0:", ":"}:
-            sp.run(["tc", "qdisc", "replace", "dev", nic, "root", "handle", "1:", "mq"], check=True)
-            root, children = inspect()
-            if (not root or root["kind"] != "mq" or not children
-                    or not all(_stock_or_managed(q, mtu) for q in children)):
-                return
-    elif _stock_or_managed(root, mtu) and not children:
-        children = [root]
-    else:
-        print("Preserving custom root queue discipline", root["kind"])
-        return
     # The meter's own MemoryMax applies to this boot helper. Use the
     # installation budget, capped by current physical RAM, for the NIC.
     physical = _physical_mib()
     budget = _positive(cfg.get("memory_mib"), physical or 256)
-    size = _queue_bytes(min(budget, physical or budget), len(children))
+    # Replacing a zero-handle mq creates new leaves. Recheck the entire
+    # hierarchy before touching any of them, including their classifiers.
+    for rebuilt in (False, True):
+        root, children = _queues(nic)
+        if rebuilt and (root.get("kind") != "mq" or root.get("handle") != "1:"):
+            return
+        if not _ordinary(nic, root, children):
+            print("Preserving custom transmit queues")
+            return
+        if any(q.get("backlog", 0) or q.get("qlen", 0) for q in [root, *children]):
+            print("Preserving busy transmit queues")
+            return
+        leaves = children or [root]
+        size = _queue_bytes(min(budget, physical or budget), len(leaves))
+        pending = []
+        for q in leaves:
+            opts = q.get("options") or {}
+            if (q["kind"] != "fq_codel" or opts.get("memory_limit") != size
+                    or opts.get("quantum") != QUANTUM):
+                pending.append(q)
+        if not pending:
+            return
+        try:
+            _check_filters(nic, children)
+        except RuntimeError as exc:
+            print(exc)
+            return
+        if root["kind"] != "mq" or root["handle"] == "1:":
+            break
+        sp.run(["tc", "qdisc", "replace", "dev", nic, "root", "handle", "1:", "mq"],
+               check=True, timeout=4)
+
     limit = f"{size // MIB}mb" if size >= MIB else f"{size // 1024}kb"
-    for q in children:
-        opts = q.get("options") or {}
-        if (q["kind"] == "fq_codel" and opts.get("memory_limit") == size
-                and opts.get("quantum") == QUANTUM):
-            continue
+    for q in pending:
         parent = ["root"] if q.get("root") else ["parent", q["parent"]]
         sp.run(
             [
@@ -365,8 +389,9 @@ def _fair_queues(cfg):
                 limit,
             ],
             check=True,
+            timeout=4,
         )
-    sp.run(["tc", "qdisc", "show", "dev", nic], check=True)
+    sp.run(["tc", "qdisc", "show", "dev", nic], check=True, timeout=4)
 
 
 if __name__ == "__main__":

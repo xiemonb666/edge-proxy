@@ -7,3 +7,6 @@
 *.md text eol=lf
 *.json text eol=lf
 *.html text eol=lf
+/qos/flow.o binary
+/qos/SHA256SUMS text eol=lf
+*.png binary

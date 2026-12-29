@@ -3,6 +3,9 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 export PYTHONDONTWRITEBYTECODE=1
 bash -n install.sh
+sh -n qos/build.sh
+sh -n qos/install.sh
+(cd qos && sha256sum --strict --check SHA256SUMS)
 python3 -B -m unittest discover -s tests -v
 if [[ ${1:-} == --kernel ]]; then
     if [[ $EUID != 0 ]];then echo "Use sudo bash test.sh --kernel" >&2;exit 1;fi

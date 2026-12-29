@@ -95,9 +95,14 @@ class Capacity(unittest.TestCase):
 
 class Scheduling(unittest.TestCase):
     def commands(self, *snapshots, budget=909, physical=909, mtu=1500):
+        replies = iter(map(json.dumps, snapshots))
+
+        def read(args, **kwargs):
+            return b"[]" if "filter" in args else next(replies)
+
         with (patch.object(network, "_physical_mib", return_value=physical),
               patch.object(network, "_read", return_value=str(mtu)),
-              patch.object(network.sp, "check_output", side_effect=list(map(json.dumps, snapshots))),
+              patch.object(network.sp, "check_output", side_effect=read),
               patch.object(network.sp, "run") as run, patch("builtins.print")):
             network.apply(dict(interface="eth0", memory_mib=budget))
         return [args[0][0] for args in run.call_args_list if "replace" in args[0][0]]

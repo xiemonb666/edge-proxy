@@ -27,6 +27,19 @@ def shared(mbps=900):
 
 
 class QueueTests(unittest.TestCase):
+    def test_ubuntu_fq_defaults(self):
+        opts = dict(limit=10000, flow_limit=100, buckets=1024, orphan_mask=1023,
+                    quantum=3028, initial_quantum=15140, low_rate_threshold=68750,
+                    refill_delay=40000, timer_slack=10000, horizon=10000000, horizon_drop=None)
+        def standard(**overrides):
+            q = dict(handle="8186:", kind="fq", options={**opts, **overrides})
+            return network._stock_or_managed(q, 1500)
+        self.assertTrue(standard())
+        self.assertFalse(standard(low_rate_threshold=60000))
+        self.assertFalse(standard(timer_slack=4000))
+        self.assertFalse(standard(horizon_drop=False))
+        self.assertFalse(standard(horizon_cap=None))
+
     def setUp(self):
         self.cfg = dict(interface="eth0", memory_mib=910)
         self.original = (dict(root=True, handle="1:", kind="mq"),
@@ -99,6 +112,89 @@ class QueueTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as output:
             network.apply({**self.cfg, "queue_mbps": 900})
         self.assertIn("unavailable", output.getvalue())
+
+    def boot(self, *snapshots, filters=None, failure=None):
+        replies = iter(snapshots)
+        seen = []
+
+        def read(cmd, *, timeout):
+            self.assertEqual(timeout, 4)
+            if "filter" in cmd:
+                seen.append(cmd[-1])
+                return json.dumps((filters or {}).get(cmd[-1], []))
+            self.assertIn("-s", cmd)
+            snapshot = next(replies)
+            if isinstance(snapshot, Exception):
+                raise snapshot
+            root, leaves = snapshot
+            return json.dumps([root, *leaves])
+
+        with (patch.object(network, "_physical_mib", return_value=910),
+              patch.object(network, "_read", return_value="1500"),
+              patch.object(network.sp, "check_output", side_effect=read),
+              patch.object(network.sp, "run", side_effect=failure) as run,
+              contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            network.apply(self.cfg)
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs, dict(check=True, timeout=4))
+        return [call.args[0] for call in run.call_args_list], seen, stderr.getvalue()
+
+    def test_default_skips_busy_or_custom_hierarchy(self):
+        for position, fields in [(0, dict(backlog=1)), (1, dict(qlen=1)), (2, dict(backlog=25000)),
+                                 (0, dict(options={"custom": True})), (2, dict(handle="4:")),
+                                 (2, dict(parent="1:1")), (1, dict(parent="15:1")),
+                                 (1, dict(kind="pfifo_fast", options={"bands": 4})),
+                                 (2, dict(options={"ce_threshold_selector": 3}))]:
+            with self.subTest(position=position, fields=fields):
+                root, children = copy.deepcopy(self.original)
+                [root, *children][position].update(fields)
+                self.assertEqual(self.boot((root, children)), ([], [], ""))
+        self.assertEqual(self.boot(shared()), ([], [], ""))
+
+    def test_default_checks_all_filters_before_first_change(self):
+        for parent in ("root", "8001:", "8002:"):
+            commands, seen, error = self.boot(self.original, filters={parent: [{"kind": "u32"}]})
+            self.assertEqual((commands, seen[-1], error), ([], parent, ""))
+        self.assertEqual(self.boot(self.original, filters={"8001:": None})[0], [])
+
+    def test_default_rechecks_new_mq_before_changing_leaves(self):
+        root, children = copy.deepcopy(self.original)
+        root["handle"] = "0:"
+        for child in children:
+            child["parent"] = child["parent"][1:]
+            child["handle"] = "0:"
+        boot = (root, children)
+        busy = copy.deepcopy(self.original)
+        busy[1][1]["qlen"] = 1
+        for state, filters in [(busy, None), (self.original, {"8002:": [{"kind": "bpf"}]}),
+                               (boot, None), (shared(), None)]:
+            commands, _, error = self.boot(boot, state, filters=filters)
+            self.assertEqual(commands, [["tc", "qdisc", "replace", "dev", "eth0", "root", "handle", "1:", "mq"]])
+            self.assertFalse(error)
+        for child in children:
+            child["options"] = dict(quantum=1514, memory_limit=8 << 20)
+        self.assertEqual(self.boot(boot), ([], [], ""))
+
+    def test_default_only_replaces_pending_leaves(self):
+        self.original[1][0]["options"] = dict(quantum=1514, memory_limit=8 << 20)
+        commands, seen, error = self.boot(self.original)
+        self.assertEqual(seen, ["root", "8001:", "8002:"])
+        self.assertFalse(error)
+        self.assertEqual([cmd[5:] for cmd in commands if "replace" in cmd],
+                         [["parent", "1:2", "fq_codel", "target", "5ms", "interval", "100ms",
+                           "quantum", "1514", "memory_limit", "8mb"]])
+
+    def test_default_queue_failures_do_not_block_boot(self):
+        for failure in (FileNotFoundError(), network.sp.TimeoutExpired("tc", 4),
+                        network.sp.CalledProcessError(2, "tc"), ValueError("bad JSON"),
+                        (self.original[0], [self.original[0]]), (None, [])):
+            commands, _, error = self.boot(failure)
+            self.assertFalse(commands)
+            self.assertIn("unavailable", error)
+        commands, _, error = self.boot(self.original, failure=network.sp.TimeoutExpired("tc", 4))
+        self.assertEqual(len(commands), 1)
+        self.assertIn("unavailable", error)
 
 
 class PoolTests(unittest.TestCase):

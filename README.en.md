@@ -1,79 +1,136 @@
 # Edge Proxy
 
-[简体中文](README.md) · [Release v1.4.0](https://github.com/xiemonb666/edge-proxy/releases/tag/v1.4.0) · [Security](SECURITY.md) · [Privacy](docs/privacy.md)
+**Manage routing, subscriptions and traffic budgets for multiple devices on one Ubuntu server.**
 
-A self-hosted, dual-stack personal gateway for dedicated Ubuntu 24.04 servers. It serves Hysteria 2 over UDP and AnyTLS over TCP on port 443. The console runs over SSH. Each device can receive its own revocable subscription and both transports share a monthly data budget.
+[简体中文](README.md) · [Quick start](#quick-start) · [Client profiles](#client-profiles) · [Measurements](#measurements) · [Upgrades](#upgrades)
 
-- **Forwarding** uses sing-box, HAProxy and an isolated Go TLS service. Linux handles queues and quota enforcement. Python is used for provisioning, accounting, administration and optional client utilities.
-- **Routing** uses four MRS rule providers cached by the client and refreshed weekly. The included regional policy sends local networks and identified mainland China destinations directly. A list of application-specific routes takes priority for some services.
-- **Clients** include [Clash Verge Rev and Clash Mi](docs/clients.md) profiles, a lightweight preset, sing-box 1.14 TUN and loopback configurations, and URI lists. Some apps replace DNS or routing settings. Importing just the URI list does not install the routing policy.
-- **Limits** default to 800 decimal GB of client traffic and a separate 1,800 GB interface guard per UTC calendar month. Metering includes overhead. Provider accounting can differ.
+[![Ubuntu Server 24.04](https://img.shields.io/badge/Ubuntu_Server-24.04-E95420?style=flat-square)](docs/operations.md)
+[![IPv4 and IPv6](https://img.shields.io/badge/Network-IPv4_%2B_IPv6-167D9B?style=flat-square)](docs/architecture.md)
+[![Edge Flow v1.8.0](https://img.shields.io/badge/Edge_Flow-v1.8.0-13795B?style=flat-square)](qos/README.md)
+[![License details](https://img.shields.io/badge/License-MIT_%C2%B7_GPL--2.0--only-475569?style=flat-square)](#license)
 
-Modern profiles enable TLS 1.3 with ECH. The outer hostname is the same public service name. It remains visible along with the IP, packet lengths and timing. Plain URI lists and older profiles do not carry these ECH settings. Refresh an existing subscription after upgrading.
+Edge Proxy generates Mihomo and sing-box profiles for individuals and small teams. Devices can reach local destinations directly, use a shared gateway for everyday traffic and spread downloads across multiple connections. Administration stays on SSH.
 
-## Changes in v1.4.0
+For example, browsing a GitHub repository and calling its API use the everyday route. When a release download redirects to a dedicated file host, the new connection enters the download pool. **New in v1.8**, the optional [Edge Flow scheduler](qos/README.md) uses live traffic to decide when a long transfer should briefly yield to another connection.
 
-- Refresh the existing full subscription. In rule mode use `Auto`, `Download → Adaptive transfer` and `Transfer mode → On demand`. Recognized payload hosts use the download pool automatically. Each ordinary HTTPS connection stays intact. The optional verified file client can redistribute an unread suffix when spare workers are available.
-- Interactive and download groups check the active path every five seconds when in use. Hysteria 2 gets priority, with two shared AnyTLS backups. A failed request may still need a retry. Both address families are preferred in turn on dual-stack gateways.
-- Keep the default adaptive pool on unmeasured paths. On a dedicated host with measured capacity, `sudo proxyctl queue` reports the optional aggregate egress budget. Use `sudo proxyctl pool` to inspect the separate per-session settings for full subscriptions. Use `sudo proxyctl queue off` and `sudo proxyctl pool auto --drain` to restore defaults, then refresh. Lite always uses two adaptive download sessions. Check [the validation notes](docs/validation.md) for limitations.
+[![SSH overview showing two active identities, monthly usage, transfer rates, service health and certificate status](docs/images/dashboard.png)](docs/operations.md#面板与设备)
 
-## Changes in v1.3.1
+*The console uses Chinese labels. This preview uses synthetic data. Press `2` for devices, `3` for network metrics and `4` for maintenance.*
 
-- This release introduced separate TCP backup checks for active browsing and download groups. Dual-stack gateways use an IPv6-preferred connection followed by a literal IPv4 endpoint. The normal latency selector keeps its dual-stack connection.
-- Active fallback groups check every 12 seconds when used. The full latency ranking runs on a 90-second interval. Idle checks can be skipped. Detection takes time and interrupted requests can still need a retry. [Failover tests](docs/validation.md#v131-故障回退) include a loopback test with synthetic transports.
-- The SSH network panel shows recent ENA counter changes next to cumulative totals when the driver has comparable samples.
+## Quick start
 
-## Changes in v1.3.0
+> [!WARNING]
+> Use a **dedicated Ubuntu Server 24.04 host**. The installer manages inbound firewall rules, adjusts kernel networking settings and installs system services. Take a snapshot and verify console access first. For an existing gateway, see [Upgrades](#upgrades).
 
-- Keep the default Download selector. Identified downloads, package distribution and video segments use an independent pool of adaptive sessions. The full profile supports two to ten lanes. Lite uses two lanes. Separate connections can share the available capacity. A single encrypted request stays intact. TCP is available as a fallback when UDP fails.
-- Dual-stack Mihomo profiles use address preferences and a local gateway host mapping, with a separate IPv4 TCP endpoint. Regional domain and IP rules remain in place. Update the existing remote profile after upgrading. Check application overrides if a mobile client still shows old entries.
-- Installation sizes the session pools, socket buffers and per-queue budgets using visible CPU, memory, cgroup limits and TX queues. The advertised NIC speed does not set the WAN rate. Existing manual lane counts are retained on upgrade.
-- A [Windows console builder](windows/portable/README.md) prepares eight local tools from public source using a previously verified SSH host key. It compiles the C# menu locally and leaves the key directory empty. Keep generated kits private.
-- Additional changes cover TLS half-close handling, DNS failover, bounded retry admission for the range client and batched SQLite reads for optional routing checks. See the [measurement conditions](docs/validation.md) for limitations.
+| Requirement | What to prepare |
+| --- | --- |
+| Host | systemd, Git and sudo access. Tested on amd64. The arm64 installation path has not been verified on hardware. |
+| DNS | Point one A record at the server's public IPv4 address. Add AAAA only if the same host has working IPv6. |
+| Inbound | Keep SSH accessible. Allow UDP 443 for Hysteria 2 and TCP 443 for AnyTLS and subscriptions. Automatic certificate issuance and renewal also need TCP 80. |
 
-## Changes in v1.2
-
-- Standard and lite Mihomo profiles try regional encrypted DNS for unclassified domains. If you prefer that these queries go through the gateway, use `sudo proxyctl link private` or `sudo proxyctl link private-lite`. Identified local networks and mainland destinations still use direct routes. Check client overrides and cached rules after refreshing.
-- `sudo proxyctl tls-check` verifies eight public service endpoints from the gateway without sending account data. The result does not establish whether a phone's TLS checks succeeded.
-- `sudo proxyctl refresh` regenerates profiles from the installed code when the TCP frontend is idle. A full software upgrade still requires the installer. `sudo proxyctl installer` now prints a checksum-verifying command by default if distribution is enabled.
-- Optional local tools support partial range recovery and opt-in background HTTPS comparisons with `--active-only`. The latter works only for explicitly selected sites and applications configured to use the separate local listener.
-
-## Install
-
-The installer builds the standard-library TLS service using a SHA-256 checked Go 1.27.5 toolchain in a temporary directory. Use a dedicated Ubuntu Server 24.04 machine with systemd and a domain pointing directly to its public IPv4 address. An optional AAAA record must lead to a working IPv6 address on the same server. Retain SSH and console recovery access. Allow TCP 80 for HTTP-01 renewal, TCP 443 and UDP 443 in the cloud firewall. The installer changes local firewall rules and network settings. Take a snapshot before installation. Existing public services may become inaccessible.
-
-The command below downloads the v1.4.0 installer, checks its SHA-256 digest and runs the interactive installer. Review the project before granting root privileges. A hash in the same repository does not protect against a compromised publisher.
+Get the current `main` branch on the server. Review the revision and installer before granting administrative privileges.
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 180 'https://github.com/xiemonb666/edge-proxy/releases/download/v1.4.0/edge-proxy-install.sh' -o "$f"; echo '575fbdac5f0952a8829316e55314d08615aba098d8e84ce47c5b1368542dfaac  '"$f" | sha256sum -c -; sudo bash "$f")
+git clone --depth 1 https://github.com/xiemonb666/edge-proxy.git
+cd edge-proxy
+git log -1 --oneline
+bash install.sh --help
 ```
 
-Alternatively, unpack the source archive and run `sudo bash install.sh`. For an existing installation the installer preserves credentials, settings and the monthly ledger and briefly restarts services. New installations use Certbot with a deployment hook. A certificate supplied using `--cert-chain` and `--cert-key` requires a separate renewal job maintained by the operator.
-
-## Operate
+Follow the prompts for the domain, certificate email and terms. Certbot handles renewal by default.
 
 ```bash
+sudo bash install.sh
 sudo proxyctl check
 sudo proxyctl
-sudo proxyctl traffic
-sudo proxyctl device add phone
-sudo proxyctl device link phone lite
 ```
 
-The live console currently uses Chinese labels. Press **1** for the overview, **2** for active identities, **3** for network and system metrics, **4** for maintenance and **Q** to quit. `sudo proxyctl stats --json` returns an aggregate snapshot. Active identities count distinct credentials attached to observed connections. Several physical devices can share a credential. Adding or revoking identities can interrupt sessions.
+The base gateway can now serve clients. For a custom SSH port, pass `--ssh-port PORT` at first installation. Use `--cert-chain` and `--cert-key` together with absolute paths for an existing certificate. Supply your own renewal job in that case and call `sudo proxyctl cert` after renewal. [Tagged releases](https://github.com/xiemonb666/edge-proxy/releases) have their own versions. The single-file installer includes the base gateway only.
 
-Treat subscription URLs as passwords. Keep them out of issues, screenshots and online converters. The public landing page has no administration controls. Visitors can see the service and a network observer can still see addresses, packet sizes, timing and some handshake metadata. This project does not promise anonymity, immunity to scanning or a minimum throughput. The gateway does not install a client root CA or decrypt end-to-end site HTTPS.
+## Client profiles
 
-## Test and build
+Run **one** command on the server. Add the resulting URL as a remote configuration, select it and enable rule mode.
+
+| Use case | Command |
+| --- | --- |
+| Clash Verge Rev, Clash Mi or a recent Mihomo core | `sudo proxyctl link clash` |
+| Fewer channels on a phone or tablet | `sudo proxyctl link lite` |
+| Resolve unclassified domains through the gateway first | `sudo proxyctl link private` or `sudo proxyctl link private-lite` |
+| TUN client compatible with sing-box 1.14 | `sudo proxyctl link singbox` |
+| Local HTTP/SOCKS listener on a desktop or Linux client | `sudo proxyctl link mixed` |
+
+> [!IMPORTANT]
+> **Treat subscription URLs as passwords.** Keep them out of public issues, screenshots and online converters. For separate revocation, create an identity with `sudo proxyctl device add tablet` and get its link with `sudo proxyctl device link tablet lite`. Adding or revoking identities can interrupt sessions.
+
+Mihomo defaults to `Auto` for everyday traffic and `Adaptive transfer` for downloads. Keep `Transfer mode` on `On demand` in the full profile. Lite uses two adaptive channels. Importing individual nodes omits the profile's DNS, routing and fallback policies.
+
+## Routing
+
+| Traffic | Policy |
+| --- | --- |
+| LAN and mainland China destinations | Client-side domain and IP rules allow direct access. Unclassified domains get a second check against the resolved address. |
+| Chats, voice input, images, ordinary video and mixed sites | Reuse the everyday path when gateway routing is needed. Selected authentication and interactive hosts have priority rules. |
+| Models, datasets, archives, release assets and packages | New connections to dedicated file hosts use the download pool. Multiple connections can use different channels. |
+| UDP unavailable | Mihomo checks the preferred path and a shared AnyTLS fallback in the background. Applications may have to retry interrupted requests. |
+
+Mihomo supports IPv4-only and dual-stack profiles. The dual-stack everyday group refreshes its ranking every 17 seconds. Sleep, app overrides and connection reuse affect recovery time. Native sing-box profiles use separate path selection.
+
+## Optional server scheduling
+
+The client picks a route when a connection starts. **Edge Flow schedules replies while data is moving.** When a sustained download competes with recent foreground traffic on another connection, it can briefly defer the large flow. Downloads without competition can pass through immediately.
+
+This covers new TCP 443 connections from the gateway to websites. It does not decrypt site HTTPS, separate requests within one HTTP/2 connection, handle website-side HTTP/3 or split a single download across channels. No dedicated downloader or subscription change is required.
+
+Start with `sudo proxyctl queue`. A fresh gateway has no fixed egress rate by default. Edge Flow requires an existing, measured project-managed TBF and FQ-CoDel queue, a dedicated sing-box account, a single default IPv4 interface and Linux support for TCX, IFB and FQ. Check the [full requirements](qos/README.md) first. On a compatible gateway, run the following from the repository root for the first installation.
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-bash test.sh
-python3 -B src/release.py ../edge-proxy-install.sh
+(
+  set -e
+  cd qos
+  sha256sum --strict --check SHA256SUMS
+  sudo python3 -IB manage.py check
+  sudo sh ./install.sh
+  sudo edge-flow
+)
 ```
 
-On a dedicated Ubuntu test host with server dependencies installed, `sudo bash test.sh --kernel` runs additional tests in network namespaces. See [validation notes](docs/validation.md), [architecture](docs/architecture.md) and [contribution guidelines](CONTRIBUTING.md). Public docs are primarily in Chinese.
+If preflight fails, keep the base configuration. Once installed, `sudo edge-flow json` shows counters. Use `sudo edge-flow off` to stop and disable the extension or `sudo edge-flow on` to re-enable it. The gateway's `proxyctl perf` command only collects diagnostics.
 
-[MIT](LICENSE) applies to this project's original code. Upstream packages, certificates and routing data are distributed by their own providers under their respective terms.
+## Measurements
+
+Five paired runs compared the same gateway with scheduling off and on. Windows builds of the Mi and Verge cores shared the same Wi-Fi. Each run combined six ordinary downloads with image requests, video ranges and small synthetic uploads.
+
+| Metric | Off | On |
+| --- | ---: | ---: |
+| Mean aggregate throughput | 625.9 Mbps | 655.6 Mbps |
+| Image on a reused connection, p95 | 200.4 ms | 127.6 ms |
+| Video range on a reused connection, p95 | 341.5 ms | 197.7 ms |
+| First image, p95 | 331.0 ms | 386.6 ms |
+| Single-file throughput, two separate pairs | 259.1 Mbps | 258.1 Mbps |
+
+Both reused-connection p95 values fell in all five pairs. Throughput improved in three. First-image p95 rose in four, and the last 10% of single-file transfers took longer in both pairs. These observations cover one network and HTTP/2 samples. They do not establish mobile playback performance. See [per-run data and methodology](docs/edge-flow-benchmarks.md).
+
+## Operations
+
+| Task | SSH command |
+| --- | --- |
+| Inspect usage and active identities | `sudo proxyctl` or `sudo proxyctl stats --json` |
+| Check certificate health | `sudo proxyctl certificate` |
+| Sample CPU, queue backlog and drops for 30 seconds | `sudo proxyctl perf --sample 30` |
+| Inspect the egress queue and download pool | `sudo proxyctl queue` and `sudo proxyctl pool` |
+
+By default, identities share a monthly 800 GB client budget. A separate 1,800 GB guard counts both directions on the public interface, including other host traffic. The ledger uses UTC months. Check your provider's accounting before choosing limits.
+
+## Upgrades
+
+Schedule a maintenance window. The base installer restarts services. Take a snapshot, keep console access and stop Edge Flow with `sudo edge-flow off` if active. From a trusted new source tree, run `sudo bash install.sh` without first-install flags. Check `sudo proxyctl check` and `sudo proxyctl queue` before re-enabling the extension. Refresh the existing subscription in each app. Credentials and the monthly ledger are retained.
+
+`sudo proxyctl refresh` regenerates profiles from the installed version. It does not fetch new code. Edge Flow ships separately and its installer refuses to overwrite a different build.
+
+## Documentation and contributions
+
+The detailed guides are primarily in Chinese. Start with [clients](docs/clients.md), [operations](docs/operations.md), [architecture](docs/architecture.md), [privacy](docs/privacy.md) or [testing](docs/validation.md). See [contributing](CONTRIBUTING.md) for the development workflow and [security](SECURITY.md) for private reports. Remove credentials, subscriptions and host details from all public examples.
+
+## License
+
+The gateway, management utilities and clients use the [MIT license](LICENSE). The Edge Flow kernel program [flow.bpf.c](qos/flow.bpf.c) and its compiled object `flow.o` use [GPL-2.0-only](qos/COPYING.bpf). Third-party software and routing data retain their respective licenses.

@@ -54,15 +54,46 @@ class Regional(unittest.TestCase):
                 rules = profile["rules"]
                 for host in INTERACTIVE + AUTH_RESOURCES + BULK:
                     self.assertEqual(policy["+." + host], policy["rule-set:SitesWorld"])
-                    group = "Download" if host in BULK else "Lab"
-                    self.assertLess(rules.index(f"DOMAIN-SUFFIX,{host},{group}"),
-                                    rules.index("RULE-SET,SitesCN,DIRECT"))
-                self.assertLess(rules.index("DOMAIN-SUFFIX,api-inference.huggingface.co,Lab"),
-                                rules.index("DOMAIN-SUFFIX,huggingface.co,Download"))
-                self.assertEqual(rules[-5:], [
+                for host in BULK:
+                    self.assertLess(list(policy).index("rule-set:SitesCN"), list(policy).index("+." + host))
+                domestic = rules.index("RULE-SET,SitesPrivate,DIRECT")
+                for host in INTERACTIVE + AUTH_RESOURCES:
+                    self.assertLess(rules.index(f"DOMAIN-SUFFIX,{host},Lab"), domestic)
+                self.assertEqual(rules[domestic:], [
+                    "RULE-SET,SitesPrivate,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT",
                     "RULE-SET,SitesCN,DIRECT", "RULE-SET,IPCN,DIRECT,no-resolve",
+                    *(f"DOMAIN-SUFFIX,{host},Download" for host in BULK),
                     "RULE-SET,SitesWorld,Lab", "RULE-SET,IPCN,DIRECT", "MATCH,Lab",
                 ])
+
+    def test_mixed_origins_and_media_follow_geographic_rules(self):
+        profile = make(CFG)
+        rules = profile["rules"]
+        policy = profile["dns"]["nameserver-policy"]
+        for host in ("huggingface.co", "hf.co", "github.com", "registry.npmjs.org",
+                     "storage.googleapis.com", "registry-1.docker.io", "redis.io",
+                     "googlevideo.com", "youtube.com", "youtubei.googleapis.com", "ytimg.com",
+                     "youtu.be", "x.com", "twitter.com", "twimg.com", "video.twimg.com", "t.co"):
+            with self.subTest(host=host):
+                self.assertNotIn("+." + host, policy)
+                self.assertNotIn(host, policy)
+                self.assertFalse(any(f",{host}," in r or f",{host})" in r for r in rules))
+        for host in BULK:
+            self.assertFalse(any(host == s or host.endswith("." + s)
+                                 for s in INTERACTIVE + AUTH_RESOURCES), host)
+
+    def test_native_domestic_rules_precede_downloads(self):
+        for tun in (False, True):
+            p = native(CFG, credentials(), tun)
+            rules = p["route"]["rules"]
+            protected = rules.index(dict(domain_suffix=INTERACTIVE + AUTH_RESOURCES, outbound="Proxy"))
+            domestic = next(i for i, r in enumerate(rules) if r.get("outbound") == "Direct"
+                            and dict(rule_set="geosite-cn") in r.get("rules", []))
+            self.assertIn(dict(domain_suffix=[".cn"]), rules[domestic]["rules"])
+            self.assertLess(protected, domestic)
+            self.assertLess(domestic, rules.index(dict(domain_suffix=BULK, outbound="Download")))
+            services = next(r for r in p["dns"]["rules"] if r.get("tag") == "services")
+            self.assertEqual(services["domain_suffix"], INTERACTIVE + AUTH_RESOURCES)
 
     def test_uniform_valid_private_bodies(self):
         for cfg in [CFG, {**CFG, "ipv6": "", "lanes": 2},
@@ -130,12 +161,13 @@ class Regional(unittest.TestCase):
                     p = make({**CFG, "ipv6": ipv6}, lite=lite, private=private)
                     groups = {g["name"]: g for g in p["proxy-groups"] if "url" in g}
                     self.assertEqual({k: g["interval"] for k, g in groups.items()}, {
-                        "Auto": 5, "Low latency": 90, "Adaptive transfer": 5,
+                        "Auto": 5, "Low latency": 17 if ipv6 else 90, "Adaptive transfer": 5,
                     })
                     self.assertEqual(groups["Auto"]["proxies"][0], "Low latency")
+                    self.assertEqual(groups["Low latency"]["tolerance"], 15)
                     for group in groups.values():
                         self.assertIs(group["lazy"], True)
-                        self.assertEqual(group["timeout"], 2200 if group["type"] == "fallback" else 2700)
+                        self.assertEqual(group["timeout"], 2200 if ipv6 or group["type"] == "fallback" else 2700)
                         self.assertEqual(group["max-failed-times"], 2)
                         self.assertEqual(group["expected-status"], 204)
                         self.assertEqual(group["url"], "https://www.gstatic.com/generate_204")

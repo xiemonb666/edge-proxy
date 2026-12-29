@@ -112,6 +112,15 @@ def _inline_routes(src, gw):
         if _matches(src["proxy-groups"], routes["proxy-groups"]):
             return routes
         if not legacy_pool:
+            # Upgrade only a complete 1.4.0 dual-stack template. Compare a
+            # separate copy, retaining the current locally generated ranking
+            # and leaving the user's source and live controller untouched.
+            if ip6 and not cached:
+                prior = copy.deepcopy(routes["proxy-groups"])
+                rank = next(g for g in prior if g["name"] == "Low latency")
+                rank.update(interval=90, timeout=2700, tolerance=15)
+                if _matches(src["proxy-groups"], prior):
+                    return routes
             raise ValueError
 
         # Rebuild exact cached templates from trusted defaults. Never accept
@@ -291,7 +300,12 @@ def plan(src, urls, listen, interface):
         for p, route in [(direct, "DIRECT"), (via, gw)]
     ]
     groups = {}
+    # Mixed origins are no longer bulk routes. Do not probe private or
+    # signed objects on their parent sites when an old profile is imported.
     protected = set(INTERACTIVE + AUTH_RESOURCES + BULK)
+    protected.update(("huggingface.co", "hf.co", "huggingfaceusercontent.com",
+                      "github.com", "githubusercontent.com", "storage.googleapis.com",
+                      "registry.npmjs.org", "registry-1.docker.io"))
     protected.update(host.lower() for host in cfg.get("hosts", {}))
     for rule in cfg["rules"]:
         kind, target, *_ = rule.split(",")

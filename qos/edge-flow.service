@@ -1,0 +1,40 @@
+[Unit]
+Description=Edge Proxy adaptive HTTPS download scheduling
+After=network-online.target edge-meter.service sing-box.service
+ConditionPathExists=/etc/edge-proxy/settings.json
+ConditionPathExists=/opt/edge-flow/flow.o
+
+[Service]
+Type=exec
+ExecStartPre=+/usr/bin/python3 -ISB /opt/edge-flow/preflight.py
+ExecStart=/usr/bin/python3 -I -B -u /opt/edge-flow/control.py --installed --mode active --recover
+TimeoutStopSec=16s
+Restart=no
+User=root
+UMask=0077
+RuntimeDirectory=edge-flow
+RuntimeDirectoryMode=0700
+LimitMEMLOCK=32M
+MemoryMax=96M
+TasksMax=16
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SocketBindDeny=any
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_NET_RAW CAP_PERFMON
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+

@@ -22,4 +22,18 @@ bash test.sh
 3. 新增安装必需文件时同步更新 `src/release.py` 中的 `FILES` 和相关测试。检查单文件安装包不包含机器配置。
 4. 安全问题的报告方式请阅读 [SECURITY.md](SECURITY.md)。任何真实凭据都应先撤销，再分析。
 
-提交的项目自有代码沿用 [MIT 许可](LICENSE)。第三方程序和规则库的权利仍归对应作者。
+## 调度扩展
+
+独立的 [Edge Flow](qos/README.md) 不在基础网关的单文件安装包中。修改扩展后，使用下列命令核对包内文件。内核程序有变更时，先在 Linux 上按扩展文档重建 `flow.o`，核对结果并同步维护 `qos/SHA256SUMS` 中的九个固定条目。
+
+```bash
+(cd qos && sha256sum --strict --check SHA256SUMS)
+```
+
+在具备 TCX、IFB 和 FQ 的专用测试机上，从仓库根目录执行以下命令。测试子进程会在工作目录加载同目录的模块，因此请先切换到受信任的扩展目录。不要在宿主网络命名空间直接运行实验脚本。
+
+```bash
+(cd qos && sudo unshare --net python3 -IBu lab.py)
+```
+
+项目代码沿用 [MIT 许可](LICENSE)，其中 `qos/flow.bpf.c` 及其编译产物 `qos/flow.o` 适用 [GPL-2.0-only](qos/COPYING.bpf)。第三方程序和规则库遵循各自的许可。

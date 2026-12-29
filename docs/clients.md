@@ -36,7 +36,7 @@ sudo proxyctl device link tablet private-lite
 
 如果管理员已轮换凭据或撤销了旧身份，刷新原链接可能失败。请使用当前设备有效的新链接。服务端更新、客户端刷新和系统 VPN 重新载入是三个独立步骤。
 
-在 v1.4.0 中，`Auto` 和 `Adaptive transfer` 分别检查日常与下载路径，共用两条 AnyTLS 备用线路。`Standby 1` 在双栈网关优先使用 IPv6，可退回 IPv4。`Standby 2` 直接连接内置 IPv4 地址。日常排名组只比较 Hysteria 2，TCP 回退由外层负责。
+在当前 Mihomo 配置中，`Auto` 和 `Adaptive transfer` 分别检查日常与下载路径，共用两条 AnyTLS 备用线路。`Standby 1` 在双栈网关优先使用 IPv6，可退回 IPv4。`Standby 2` 直接连接内置 IPv4 地址。日常排名组只比较 Hysteria 2，TCP 回退由外层负责。
 
 ## 下载模式
 
@@ -46,14 +46,14 @@ sudo proxyctl device link tablet private-lite
 
 | 选择 | 适合的情况 | 新连接如何处理 |
 | --- | --- | --- |
-| 完整版 `Transfer mode → On demand` | 默认选择，软件及视频内容分发 | 按新连接轮转。管理员可按实测容量配置目标速率，未配置时由协议自适应 |
+| 完整版 `Transfer mode → On demand` | 默认选择，模型文件、归档、软件包和发行附件的专用分发主机 | 按新连接轮转。管理员可按实测容量配置目标速率，未配置时由协议自适应 |
 | 完整版 `Transfer mode → Parallel` | 已确认有充足带宽，且应用会建立多个连接 | 使用安装时设置的每通道目标速率，保留 AnyTLS 回退 |
 | 轻量版 `Download → Adaptive transfer` | 手机、平板或希望减少连接数 | 在两条自适应通道间轮转，保留 AnyTLS 回退 |
 | `Download → DL · Adaptive` | 希望多个请求共用一条自适应下载通道 | 固定使用独立的 Hysteria 2 会话，需要 UDP 可用 |
 | `Download → DL · Gentle 3 Mbps` | 希望减少对其他应用的影响 | 固定使用一条目标约 3 Mbps 的 Hysteria 2 通道，需要 UDP 可用。协议开销、补发和其他流量另计 |
 | `Download → AnyTLS · Dual` | UDP 不稳定，想直接使用 TCP | 通过订阅内置的网关地址建立 AnyTLS 连接 |
 
-订阅按域名区分交互、认证与下载。比如 Hugging Face 的推理接口优先走交互组，模型文件域名通常走下载组。网关无法从加密的 HTTPS 请求中预知响应体积，同一域名的小文件也可能进入下载组。
+订阅优先保护登录和交互服务，随后按地域判断直连。聊天、语音输入、评论、图片、视频和普通仓库页面默认走日常组。GitHub 发行附件、源码归档以及 Hugging Face 模型与数据集跳转到独立分发主机后，新连接自动选用下载组。无需手动切换。混合站点的同一条加密连接无法按单个请求的大小分拆，专用文件主机上的小对象也可能进入下载组。
 
 浏览器、系统下载和常规命令行下载均可使用相同规则。多个独立连接可以分到不同通道，HTTP/2 或 HTTP/3 在同一条连接内的请求保持在一起。只有[可选的专用工具](architecture.md#可选的大文件下载)能够核对分段、接管未读区间并验证整个文件。若蜂窝或公共 Wi-Fi 的持续带宽远低于家中实测值，轻量版可避免使用家中校准的下载速率。
 
@@ -71,7 +71,7 @@ sudo proxyctl device link tablet private-lite
 
 ## 如何确认新配置已生效
 
-1. **看配置结构。** v1.4.0 双栈 YAML 的顶层有 7 个节点，仅 IPv4 网关有 5 个。两版都有 `Standby` 和 `DLPool` 两个内联提供方，完整版还有 `AutoPool`。有些界面会把池内节点另列。完整版可以看到 `Transfer mode` 和 `On demand`，轻量版没有这两个组。若出现无法识别 `inline`、MRS 或 `ech-opts` 的错误，请核对内核版本和导入方式。
+1. **看配置结构。** 双栈 YAML 的顶层有 7 个节点，仅 IPv4 网关有 5 个。两版都有 `Standby` 和 `DLPool` 两个内联提供方，完整版还有 `AutoPool`。有些界面会把池内节点另列。完整版可以看到 `Transfer mode` 和 `On demand`，轻量版没有这两个组。若出现无法识别 `inline`、MRS 或 `ech-opts` 的错误，请核对内核版本和导入方式。
 2. **看规则集。** `SitesCN` 与 `IPCN` 处理境内域名和 IP，`SitesPrivate` 处理私有名称，`SitesWorld` 处理境外域名。首次需要经网关 TCP 443 获取 [MetaCubeX 规则](https://github.com/MetaCubeX/meta-rules-dat)。若没有记录，检查规则下载权限、网关可达性、设备时间和证书。没有缓存时，分类可能不完整。
 3. **看新连接。** 在连接页核对目标、命中规则和实际线路。境内网站通常命中 `DIRECT`，聊天和认证走网关，已知下载域名走 `Download`。健康检查的 204 响应只说明检查端点当时可达，账号权限和网站响应需要另行判断。
 4. **遇到单栈或 UDP 故障。** 标有“优先”的节点允许使用另一个地址族。可先试 `AnyTLS · Dual`。在 IPv4 可用而域名覆写异常时，`AnyTLS · IPv4` 可直接连接订阅中的 IPv4 地址，仍校验证书主机名。手动选择后，记得按需恢复自动组。

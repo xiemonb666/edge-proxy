@@ -552,6 +552,15 @@ def main():
     if action == "certificate":
         print(json.dumps(certificates.status(validate(load(CONFIG))), ensure_ascii=False, indent=2))
         return
+    if action == "perf" and sys.argv[2:]:
+        from telemetry import sample_perf
+
+        if len(sys.argv) != 4 or sys.argv[2] != "--sample" or not re.fullmatch(
+            r"[0-9]{1,3}", sys.argv[3]
+        ):
+            raise ValueError("perf --sample SECONDS (5..120)")
+        print(json.dumps(sample_perf(load(CONFIG)["interface"], int(sys.argv[3])), indent=2))
+        return
     if action == "help":
         print(
             "sudo proxyctl  status | traffic | perf | check | refresh [--drain] | restart | link [auto|clash|lite|private|private-lite|singbox|mixed|uri] | rotate | cert | apply"
@@ -560,6 +569,7 @@ def main():
         print("sudo proxyctl  panel | stats [--json] | certificate | renew | tls-check [--json]")
         print("sudo proxyctl  pool [auto | LANES MBPS_PER_LANE] [--drain]")
         print("sudo proxyctl  queue [off|50..2000]   shared egress Mbps")
+        print("sudo proxyctl  perf --sample SECONDS   5..120, read-only local counters")
         print("sudo proxyctl  installer [enable|verified|url|rotate|disable]")
         return
     with (ETC / "admin.lock").open("a") as fp:

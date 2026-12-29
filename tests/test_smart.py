@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from itertools import product
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -60,6 +61,56 @@ class PoolTest(unittest.TestCase):
                 self.assertEqual(lane["password"], "H" * 43)
                 lane["password"] = "other"
                 self.assertEqual(source, before)
+
+    def test_dual_stack_ranking_requires_a_complete_release(self):
+        fields = ("interval", "timeout", "tolerance")
+        v14 = (90, 2700, 15)
+        v141 = (17, 2200, 15)
+        for lite, changes in ((True, {}), (False, {}), (False, dict(pool_lanes=3, pool_mbps=300))):
+            source = make({**self.settings, **changes}, lite=lite)
+            rank = next(g for g in source["proxy-groups"] if g["name"] == "Low latency")
+            current = tuple(rank[k] for k in fields)
+            self.assertEqual(current, v141)
+            releases = (current, v14)
+            for values in product(*(sorted(set(column)) for column in zip(*releases))):
+                with self.subTest(lite=lite, changes=changes, values=values):
+                    rank.update(zip(fields, values))
+                    if values in releases:
+                        before = copy.deepcopy(source)
+                        cfg = self.plan(source)
+                        expected = copy.deepcopy(before["proxy-groups"])
+                        next(g for g in expected if g["name"] == "Low latency").update(zip(fields, current))
+                        self.assertEqual(cfg["proxy-groups"][:-1], expected)
+                        self.assertEqual(source, before)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                            self.plan(source)
+            for values in releases:
+                rank.update(zip(fields, values))
+                for override in (
+                    {"interval": float(rank["interval"])}, {"timeout": float(rank["timeout"])},
+                    {"tolerance": float(rank["tolerance"])}, {"tolerance": False},
+                    {"url": "https://other.example.org/"}, {"lazy": False},
+                ):
+                    with self.subTest(values=values, override=override):
+                        bad = copy.deepcopy(source)
+                        next(g for g in bad["proxy-groups"] if g["name"] == "Low latency").update(override)
+                        with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                            self.plan(bad)
+
+    def test_new_ranking_excludes_single_stack_and_classic_profiles(self):
+        current = next(g for g in make(self.settings)["proxy-groups"] if g["name"] == "Low latency")
+        for settings, flags in (
+            ({**self.settings, "ipv6": ""}, {}),
+            (self.settings, {"_legacy": True}),
+            (self.settings, {"_v132": True}),
+        ):
+            source = make(settings, **flags)
+            self.assertEqual(self.plan(source)["proxy-groups"][:-1], source["proxy-groups"])
+            rank = next(g for g in source["proxy-groups"] if g["name"] == "Low latency")
+            rank.update({k: current[k] for k in ("interval", "timeout", "tolerance")})
+            with self.assertRaisesRegex(ValueError, "Unexpected proxy pool"):
+                self.plan(source)
 
     def test_standby_and_legacy_routes_cannot_be_mixed(self):
         for lite in (True, False):
@@ -326,6 +377,13 @@ class PolicyTest(unittest.TestCase):
             "files.pythonhosted.org",
             "claude.com",
             "cdn.huggingface.co",
+            "hf.co",
+            "github.com",
+            "raw.githubusercontent.com",
+            "bucket.storage.googleapis.com",
+            "registry.npmjs.org",
+            "registry-1.docker.io",
+            "voice.chatgpt.com",
         ):
             with (
                 self.subTest(host=host),

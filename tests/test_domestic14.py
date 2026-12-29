@@ -20,7 +20,7 @@ from dns_fixture import resolver
 def fixture(missing):
     # Use the same closed REJECT groups as the full MRS suite. The synthetic
     # names deliberately overlap across domain, address and service rules.
-    with patch.multiple(profiles, BULK=["files.test"], INTERACTIVE=["chat.files.test"],
+    with patch.multiple(profiles, BULK=["files.test", "files.cn"], INTERACTIVE=["chat.files.test"],
                         AUTH_RESOURCES=["login.files.test"]):
         cfg, _ = mihomo.fixture()
     v4, v6 = "192.0.2.11", "2001:db8:1::11"
@@ -28,14 +28,15 @@ def fixture(missing):
     cfg["hosts"] = {
         "plain4.test": v4, "plain6.test": v6, "overseas4.test": other4, "overseas6.test": other6,
         "ordinary.cn": other4, "listed.test": other6, "overlap.test": other4,
-        "chat.files.test": v4, "login.files.test": v6, "cdn.files.test": v6,
+        "chat.files.test": v4, "login.files.test": v6, "cdn.files.test": other6,
+        "private.files.test": other4, "cdn.files.cn": other6,
         "foreign.files.test": other6, "download.test": v4,
     }
     payloads = {
         "SitesCN": ["listed.test", "overlap.test", "download.test", "cdn.files.test",
                     "chat.files.test", "login.files.test"],
-        "SitesWorld": ["overlap.test", "foreign.files.test"],
-        "SitesPrivate": ["local-network.test"],
+        "SitesWorld": ["overlap.test", "foreign.files.test", "cdn.files.test"],
+        "SitesPrivate": ["private.files.test"],
         "IPCN": ["192.0.2.0/24", "2001:db8:1::/48"],
     }
     for name, provider in cfg["rule-providers"].items():
@@ -50,7 +51,10 @@ def fixture(missing):
         v4: ip, v6: ip, other4: "Lab", other6: "Lab", "plain4.test": ip, "plain6.test": ip,
         "overseas4.test": "Lab", "overseas6.test": "Lab", "ordinary.cn": "DIRECT",
         "listed.test": site, "overlap.test": site, "chat.files.test": "Lab", "login.files.test": "Lab",
-        "cdn.files.test": "Download", "foreign.files.test": "Download",
+        # Give overlapping domain rules foreign answers to isolate their precedence.
+        "cdn.files.test": "Download" if "SitesCN" in missing else "DIRECT",
+        "private.files.test": "Download" if "SitesPrivate" in missing else "DIRECT",
+        "cdn.files.cn": "DIRECT", "foreign.files.test": "Download",
         "download.test": ip if "SitesCN" in missing else "DIRECT",
     }
 
@@ -97,10 +101,13 @@ class Domestic(unittest.TestCase):
                 for upstream in (dns["nameserver"], dns["default-nameserver"], *dns["nameserver-policy"].values()):
                     self.assertEqual(upstream, ["udp://127.0.0.1:50002"])
                 rules = cfg["rules"]
-                self.assertLess(rules.index("DOMAIN-SUFFIX,files.test,Test-Download"),
-                                rules.index("RULE-SET,SitesCN,Test-DIRECT"))
-                self.assertIn("DOMAIN-SUFFIX,cn,Test-DIRECT", rules)
-                self.assertIn("RULE-SET,IPCN,Test-DIRECT,no-resolve", rules)
+                protected = rules.index("DOMAIN-SUFFIX,login.files.test,Test-Lab")
+                download = rules.index("DOMAIN-SUFFIX,files.test,Test-Download")
+                for direct in ("RULE-SET,SitesPrivate,Test-DIRECT", "DOMAIN-SUFFIX,cn,Test-DIRECT",
+                               "RULE-SET,SitesCN,Test-DIRECT", "RULE-SET,IPCN,Test-DIRECT,no-resolve"):
+                    self.assertLess(protected, rules.index(direct))
+                    self.assertLess(rules.index(direct), download)
+                self.assertLess(download, rules.index("RULE-SET,SitesWorld,Test-Lab"))
                 self.assertEqual(rules[-2:], ["RULE-SET,IPCN,Test-DIRECT", "MATCH,Test-Lab"])
 
 

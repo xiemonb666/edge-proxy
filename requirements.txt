@@ -1,3 +1,4 @@
 # Optional client utilities and local unit tests. Server packages come from Ubuntu.
 PyYAML>=6.0.2,<7
 requests[socks]>=2.32.5,<3
+rich>=13,<16

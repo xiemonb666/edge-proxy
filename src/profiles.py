@@ -59,47 +59,41 @@ AUTH_RESOURCES = [
     "lh3.googleusercontent.com",
     "challenges.cloudflare.com",
 ]
-BULK = [
-    "huggingface.co",
-    "hf.co",
-    "xethub.hf.co",
-    "huggingfaceusercontent.com",
-    "download.pytorch.org",
-    "release-assets.githubusercontent.com",
-    "objects.githubusercontent.com",
-    "objects-origin.githubusercontent.com",
-    "github-registry-files.githubusercontent.com",
-    "pkg-containers.githubusercontent.com",
-    "github-cloud.githubusercontent.com",
-    "github-cloud.s3.amazonaws.com",
-    "github-releases.githubusercontent.com",
-    "codeload.github.com",
-    "files.pythonhosted.org",
-    "repo.anaconda.com",
-    "conda.anaconda.org",
-    "registry.npmjs.org",
-    "registry-1.docker.io",
-    "production.cloudflare.docker.com",
-    "production.cloudfront.docker.com",
-    "developer.download.nvidia.com",
-    "builds.dotnet.microsoft.com",
-    "speed.cloudflare.com",
-    # Payload origins. The video player, comments, docs and repository
-    # pages stay on the ordinary low-latency group.
-    "googlevideo.com",
-    "dl.google.com",
-    "dl.googleusercontent.com",
-    "download.visualstudio.microsoft.com",
-    "vscode.download.prss.microsoft.com",
-    "download.docker.com",
-    "download.jetbrains.com",
-    "download-cdn.jetbrains.com",
-    "downloads.sourceforge.net",
-    "dl-cdn.alpinelinux.org",
-    "deb.debian.org",
-    "static.rust-lang.org",
-    "storage.googleapis.com",
-]
+# The policy compiler starts mixed and unknown sites in the ordinary class.
+# Only payload origins may use the rotating pool. Do not match a whole
+# repository, registry, media service or shared object-storage namespace.
+PAYLOAD_ORIGINS = {
+    "model-data": (
+        "cdn.hf.co", "cas-bridge.xethub.hf.co", "transfer.xethub.hf.co",
+        "cas-bridge.xethub-eu.hf.co", "transfer.xethub-eu.hf.co",
+        "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co",
+        "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co",
+        "download.pytorch.org",
+    ),
+    "archives": (
+        "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+        "objects-origin.githubusercontent.com", "github-registry-files.githubusercontent.com",
+        "pkg-containers.githubusercontent.com", "github-releases.githubusercontent.com",
+        "github-cloud.s3.amazonaws.com", "codeload.github.com",
+    ),
+    "packages": (
+        "files.pythonhosted.org", "production.cloudflare.docker.com",
+        "production.cloudfront.docker.com", "dl-cdn.alpinelinux.org",
+        "deb.debian.org", "static.rust-lang.org",
+    ),
+    "distributions": (
+        "developer.download.nvidia.com", "builds.dotnet.microsoft.com",
+        "dl.google.com", "dl.googleusercontent.com", "download.visualstudio.microsoft.com",
+        "vscode.download.prss.microsoft.com", "download.docker.com",
+        "download.jetbrains.com", "download-cdn.jetbrains.com", "downloads.sourceforge.net",
+    ),
+}
+BULK = [host for origins in PAYLOAD_ORIGINS.values() for host in origins]
+
+
+# One schedule for the subscription and the local Smart client's migration
+# of the exact pre-1.4.1 dual-stack template. Does not move active streams.
+DUAL_RANK = (17, 2200, 15)
 
 
 def make(settings, lite=False, *, private=False, _legacy=False, _v132=False):
@@ -116,10 +110,12 @@ def make(settings, lite=False, *, private=False, _legacy=False, _v132=False):
     policy = {host: ["system"] for host in [*local_names, *CONNECTIVITY]}
     # Share identical resolver lists. YAML can reference one immutable
     # sequence instead of duplicating every address for every service.
-    for host in INTERACTIVE + AUTH_RESOURCES + BULK:
+    for host in INTERACTIVE + AUTH_RESOURCES:
         policy["+." + host] = worldwide
     policy.update({"rule-set:SitesPrivate": ["system"], "+.cn": localdns[:]})
     policy["rule-set:SitesCN"] = localdns[:]
+    for host in BULK:
+        policy["+." + host] = worldwide
     policy["rule-set:SitesWorld"] = worldwide[:]
     profile = {
         "mixed-port": 7890,
@@ -295,13 +291,16 @@ def make(settings, lite=False, *, private=False, _legacy=False, _v132=False):
         {
             "name": "Low latency",
             "type": "url-test",
-            "tolerance": 15,
+            "tolerance": DUAL_RANK[2] if ip6 and not classic else 15,
             # Leave TCP fallback to Auto, where both backup paths have
             # independent health. Avoid picking an idle TCP session for a
             # long-lived interactive request on a loaded access link.
             "proxies": ["AnyTLS · Dual", h6, h4] if classic else [h4, h6],
             **test,
-            "interval": 90,
+            # Refresh both active paths in the background. Existing requests
+            # and the independent download pools keep their sessions.
+            "interval": DUAL_RANK[0] if ip6 and not classic else 90,
+            "timeout": DUAL_RANK[1] if ip6 and not classic else test["timeout"],
         }
     )
     downloads = ["Adaptive transfer", adaptive, gentle, "AnyTLS · Dual"]
@@ -354,23 +353,20 @@ def make(settings, lite=False, *, private=False, _legacy=False, _v132=False):
         for net in ["::1/128", "fc00::/7", "fe80::/10", "ff00::/8"]
     )
     rules.extend("DOMAIN," + host + ",DIRECT" for host in CONNECTIVITY)
-    # Explicit rules keep latency-sensitive requests out of the download pool.
     for host in INTERACTIVE + AUTH_RESOURCES:
         rules.append("DOMAIN-SUFFIX," + host + ",Gateway")
-    for host in BULK:
-        rules.append("DOMAIN-SUFFIX," + host + ",Download")
-    rules.extend(["RULE-SET,SitesPrivate,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT"])
-    # Use a known hostname or an existing IP immediately. Only a hostname
-    # missing from both site databases needs a routing-time lookup.
-    rules.extend(
-        [
-            "RULE-SET,SitesCN,DIRECT",
-            "RULE-SET,IPCN,DIRECT,no-resolve",
-            "RULE-SET,SitesWorld,Gateway",
-            "RULE-SET,IPCN,DIRECT",
-            "MATCH,Gateway",
-        ]
-    )
+    # The first match wins. Resolve unknown names only after both site
+    # databases miss. An existing domestic address needs no DNS round trip.
+    rules.extend([
+        "RULE-SET,SitesPrivate,DIRECT", "DOMAIN-SUFFIX,cn,DIRECT",
+        "RULE-SET,SitesCN,DIRECT", "RULE-SET,IPCN,DIRECT,no-resolve",
+    ])
+    rules.extend("DOMAIN-SUFFIX," + host + ",Download" for host in BULK)
+    rules.extend([
+        "RULE-SET,SitesWorld,Gateway",
+        "RULE-SET,IPCN,DIRECT",
+        "MATCH,Gateway",
+    ])
     profile["rules"] = rules
     if not ip6:
         profile["proxies"] = [n for n in profile["proxies"] if n["server"]]
@@ -541,7 +537,7 @@ def native(settings, data, tun=True, *, dual_stack=True):
         ],
         "rules": [
             dict(domain=["localhost", *CONNECTIVITY], domain_suffix=local_suffix, server="device-dns"),
-            *remote("services", domain_suffix=INTERACTIVE + AUTH_RESOURCES + BULK),
+            *remote("services", domain_suffix=INTERACTIVE + AUTH_RESOURCES),
             dict(domain=[domain], server="local-dns", remove_client_subnet=True),
             # Two local resolvers race only for a domestic name. A valid
             # answer wins without waiting for the other provider's timeout.
@@ -603,9 +599,9 @@ def native(settings, data, tun=True, *, dual_stack=True):
             timeout="80ms",
         ),
         dict(domain_suffix=INTERACTIVE + AUTH_RESOURCES, outbound="Proxy"),
-        dict(domain_suffix=BULK, outbound="Download"),
         dict(**domestic, action="resolve", strategy="prefer_ipv4"),
         dict(**domestic, outbound="Direct"),
+        dict(domain_suffix=BULK, outbound="Download"),
         dict(action="resolve", strategy="prefer_ipv4"),
         dict(rule_set="geoip-cn", outbound="Direct"),
     ]

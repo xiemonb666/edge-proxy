@@ -136,7 +136,15 @@ class FixtureTests(unittest.TestCase):
     def test_no_live_outbound_or_unmapped_domain(self):
         with patch.object(mihomo, "mixed_port", return_value=51003):
             cfg, cases = mihomo.fixture()
-        self.assertTrue(30 <= len(cases) <= 48)
+        self.assertEqual(len(cases), 57)
+        for host in ("www.youtube.com", "video.twimg.com", "rr1---sn-lab.googlevideo.com",
+                     "github.com", "api.github.com", "huggingface.co", "registry.npmjs.org",
+                     "bucket.storage.googleapis.com", "comments.example.net", "redis.io",
+                     "voice.chatgpt.com", "antigravity.google"):
+            self.assertEqual(cases[host], "Lab")
+        for host in ("us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co", "transfer.xethub-eu.hf.co", "cdn-lfs.hf.co",
+                     "codeload.github.com", "release-assets.githubusercontent.com", "files.pythonhosted.org"):
+            self.assertEqual(cases[host], "Download")
         self.assertEqual(cfg["mixed-port"], 51003)
         self.assertEqual(cfg["bind-address"], "127.0.0.1")
         self.assertFalse(cfg["allow-lan"] or cfg["tun"]["enable"] or cfg["dns"]["enable"])
@@ -155,7 +163,7 @@ class FixtureTests(unittest.TestCase):
             answer = cfg["hosts"][name]
             self.assertEqual(cases[name], cases[answer])
             self.assertEqual(ipaddress.ip_address(answer).version, 6 if "-v6." in name else 4)
-        for name, expected in (("api-inference.huggingface.co", "Lab"), ("dl.google.com", "Download")):
+        for name, expected in (("api-inference.huggingface.co", "Lab"), ("dl.google.com", "DIRECT")):
             self.assertEqual(cases[name], expected)
             self.assertEqual(cases[cfg["hosts"][name]], "DIRECT")
 
@@ -171,7 +179,8 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(policy["+.cn"], local)
             for key in ("+.lan", "+.home.arpa", "rule-set:SitesPrivate", "connectivitycheck.gstatic.com"):
                 self.assertEqual(policy[key], ["system"])
-            for key in ("+.googlevideo.com", "+.dl.google.com", "+.api-inference.huggingface.co"):
+            for key in ("+.chatgpt.com", "+.dl.google.com", "+.api-inference.huggingface.co",
+                        "+.cdn-lfs.hf.co", "+.codeload.github.com"):
                 self.assertEqual(policy[key], remote)
             self.assertEqual(dns["nameserver"], remote if private else local)
             if private:

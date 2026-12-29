@@ -112,23 +112,27 @@ def fixture():
         "register.appattest.apple.com": "Lab", "gemini.google.com": "Lab",
         "oauth2.googleapis.com": "Lab", "challenges.cloudflare.com": "Lab",
         "accounts.google.com": "Lab", "router.huggingface.co": "Lab",
-        "api-inference.huggingface.co": "Lab", "www.youtube.com": "Lab",
-        "github.com": "Lab", "rr1---sn-lab.googlevideo.com": "Download",
-        "huggingface.co": "Download", "files.pythonhosted.org": "Download",
-        "cas-bridge.xethub.hf.co": "Download", "dl.google.com": "Download",
+        "api-inference.huggingface.co": "Lab", "voice.chatgpt.com": "Lab",
+        "antigravity.google": "Lab", "comments.example.net": "Lab", "redis.io": "Lab",
+        "github.com": "Lab", "huggingface.co": "Lab", "registry.npmjs.org": "Lab",
+        "bucket.storage.googleapis.com": "Lab",
+        # Former platform-specific routes should use the ordinary gateway.
+        "www.youtube.com": "Lab", "rr1---sn-lab.googlevideo.com": "Lab", "video.twimg.com": "Lab",
+        "us.aws.cdn.hf.co": "Download", "cdn-lfs.hf.co": "Download", "codeload.github.com": "Download",
+        "files.pythonhosted.org": "Download",
+        "cas-bridge.xethub.hf.co": "Download", "dl.google.com": "DIRECT",
         "release-assets.githubusercontent.com": "Download",
-        "download.visualstudio.microsoft.com": "Download",
-        "vscode.download.prss.microsoft.com": "Download",
+        "download.visualstudio.microsoft.com": "DIRECT",
+        "vscode.download.prss.microsoft.com": "DIRECT",
         "download.docker.com": "Download", "download-cdn.jetbrains.com": "Download",
         "deb.debian.org": "Download", "static.rust-lang.org": "Download",
-        "bucket.storage.googleapis.com": "Download",
         "transfer.xethub-eu.hf.co": "Download", "github-cloud.s3.amazonaws.com": "Download",
         "api.github.com": "Lab", "production.cloudfront.docker.com": "Download",
     }
     hosts = {
         "corp-v4.example.net": "223.5.5.5", "corp-v6.example.net": "2400:3200::1",
         "abroad.example.net": "1.1.1.1", "abroad-v6.example.net": "2606:4700:4700::1111",
-        # Explicit service routing must still win over a domestic CDN address.
+        # A static answer is distinct from a connection made to an IP literal.
         "api-inference.huggingface.co": "223.5.5.5", "dl.google.com": "2400:3200::1",
     }
     for name in cases:
@@ -158,7 +162,8 @@ def fixture():
 
 
 def exercise(port, cases, rows):
-    if len(cases) > 48:
+    # Bound the number of short-lived loopback connections in one run.
+    if len(cases) > 57:
         raise ValueError("Use a small representative set. Do not exhaust ephemeral ports.")
     seen = {}
     for h in cases:
